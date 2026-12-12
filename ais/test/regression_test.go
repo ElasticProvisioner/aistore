@@ -376,7 +376,7 @@ func TestReregisterMultipleTargets(t *testing.T) {
 			args := &apc.ActValRmNode{}
 			args.SetIDs(sids...)
 
-			id, err := api.StopMaintenance(bp, args)
+			id, err := tools.StopMaintenance(bp, args)
 			tassert.CheckError(t, err)
 			rebID = id
 		}
@@ -393,7 +393,7 @@ func TestReregisterMultipleTargets(t *testing.T) {
 	args := &apc.ActValRmNode{SkipRebalance: true}
 	args.SetIDs(sids...)
 
-	_, err := api.StartMaintenance(bp, args)
+	_, err := tools.StartMaintenance(bp, args)
 	tassert.CheckFatal(t, err)
 	inMaintenance = true
 
@@ -420,7 +420,7 @@ func TestReregisterMultipleTargets(t *testing.T) {
 	args = &apc.ActValRmNode{}
 	args.SetIDs(sids...)
 
-	rebID, err = api.StopMaintenance(bp, args)
+	rebID, err = tools.StopMaintenance(bp, args)
 	tassert.CheckFatal(t, err)
 
 	// The request was accepted and committed. Do not issue the same transition

@@ -841,7 +841,7 @@ func (m *ioContext) startMaintenanceNoRebalance() *meta.Snode {
 	target, _ := m.smap.GetRandTarget()
 	tlog.Logfln("Put %s in maintenance", target.StringEx())
 	args := &apc.ActValRmNode{DaemonID: target.ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(tools.BaseAPIParams(m.proxyURL), args)
+	_, err := tools.StartMaintenance(tools.BaseAPIParams(m.proxyURL), args)
 	tassert.CheckFatal(m.t, err)
 	m.smap, err = tools.WaitForClusterState(
 		m.proxyURL,
@@ -890,11 +890,11 @@ func isMembershipBusy(err error) bool {
 }
 
 func stopMaintenanceRetry(tb testing.TB, bp api.BaseParams, args *apc.ActValRmNode) (string, error) {
-	return membershipRetry(tb, func() (string, error) { return api.StopMaintenance(bp, args) })
+	return membershipRetry(tb, func() (string, error) { return tools.StopMaintenance(bp, args) })
 }
 
 func startMaintenanceRetry(tb testing.TB, bp api.BaseParams, args *apc.ActValRmNode) (string, error) {
-	return membershipRetry(tb, func() (string, error) { return api.StartMaintenance(bp, args) })
+	return membershipRetry(tb, func() (string, error) { return tools.StartMaintenance(bp, args) })
 }
 
 func (m *ioContext) stopMaintenance(target *meta.Snode) string {

@@ -98,7 +98,7 @@ func TestPlacementWeightsInvalid(t *testing.T) {
 			clone.Tmap[id].SetPlacementWeight(1)
 		}
 		delete(clone.Tmap, tid)
-		_, err := api.SetPlacementWeights(bp, clone)
+		_, err := tools.SetPlacementWeights(bp, clone)
 		checkHTTPStatus(t, err, http.StatusBadRequest, "missing target")
 	})
 
@@ -112,7 +112,7 @@ func TestPlacementWeightsInvalid(t *testing.T) {
 		fake.SetPlacementWeight(1)
 		delete(clone.Tmap, tid)
 		clone.Tmap[fake.ID()] = fake
-		_, err := api.SetPlacementWeights(bp, clone)
+		_, err := tools.SetPlacementWeights(bp, clone)
 		checkHTTPStatus(t, err, http.StatusBadRequest, "unknown target")
 	})
 
@@ -122,7 +122,7 @@ func TestPlacementWeightsInvalid(t *testing.T) {
 			clone.Tmap[id].SetPlacementWeight(1)
 		}
 		clone.Version--
-		_, err := api.SetPlacementWeights(bp, clone)
+		_, err := tools.SetPlacementWeights(bp, clone)
 		checkHTTPStatus(t, err, http.StatusConflict, "stale Smap")
 	})
 
@@ -132,7 +132,7 @@ func TestPlacementWeightsInvalid(t *testing.T) {
 			tsi.SetPlacementWeight(1)
 		}
 		clone.UUID = cos.GenUUID()
-		_, err := api.SetPlacementWeights(bp, clone)
+		_, err := tools.SetPlacementWeights(bp, clone)
 		checkHTTPStatus(t, err, http.StatusConflict, "wrong cluster UUID")
 	})
 
@@ -353,7 +353,7 @@ func TestPlacementBucketOverride(t *testing.T) {
 	other := pt.addBucket(300, plBckOpts{})
 	bck, bp := b.m.bck, pt.bp
 	set := func(weighting string) (string, error) {
-		return api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+		return tools.SetBucketProps(bp, bck, &cmn.BpropsToSet{
 			Placement: &cmn.PlacementConfToSet{Weighting: apc.Ptr(weighting)},
 		})
 	}
@@ -386,7 +386,7 @@ func TestPlacementBucketOverride(t *testing.T) {
 		{Chunks: &cmn.ChunksConfToSet{ObjSizeLimit: apc.Ptr(cos.SizeIEC(cos.KiB))}},
 	} {
 		update.Placement = &cmn.PlacementConfToSet{Weighting: apc.Ptr(cmn.WeightingUniform)}
-		_, err = api.SetBucketProps(bp, bck, update)
+		_, err = tools.SetBucketProps(bp, bck, update)
 		tassert.Fatalf(t, err != nil && strings.Contains(err.Error(), "multiple layout xactions"), "expected conflicting layouts, got %v", err)
 	}
 	tools.SetClusterConfig(t, cos.StrKVs{"rebalance.enabled": "false"})
@@ -466,7 +466,7 @@ func TestPlacementBucketOverride(t *testing.T) {
 	wait(xid)
 	b.uniform = true
 	pt.verify(true)
-	xid, err = api.ResetBucketProps(bp, bck)
+	xid, err = tools.ResetBucketProps(bp, bck)
 	tassert.CheckFatal(t, err)
 	wait(xid)
 	b.uniform = false
@@ -500,7 +500,7 @@ func TestPlacementWeightsECAdmission(t *testing.T) {
 	tassert.Fatalf(t, err != nil && strings.Contains(err.Error(), "including a spare"), "accepted EC migration without a spare: %v", err)
 	tassert.Fatalf(t, tools.GetClusterMap(t, proxyURL).Version == smap.Version, "rejected weights changed Smap")
 	// An override bucket is unaffected by target weights; reject removing that override instead.
-	xid, err := api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+	xid, err := tools.SetBucketProps(bp, bck, &cmn.BpropsToSet{
 		Placement: &cmn.PlacementConfToSet{Weighting: apc.Ptr(cmn.WeightingUniform)},
 	})
 	tassert.CheckFatal(t, err)
@@ -510,7 +510,7 @@ func TestPlacementWeightsECAdmission(t *testing.T) {
 	tools.WaitForRebalanceByID(t, bp, xid)
 	bmd, err := api.GetBMD(bp)
 	tassert.CheckFatal(t, err)
-	_, err = api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+	_, err = tools.SetBucketProps(bp, bck, &cmn.BpropsToSet{
 		Placement: &cmn.PlacementConfToSet{Weighting: apc.Ptr("")}, Force: true,
 	})
 	tassert.Fatalf(t, err != nil && strings.Contains(err.Error(), "including a spare"), "accepted EC migration without a spare: %v", err)
@@ -625,7 +625,7 @@ func TestPlacementWeightsJobs(t *testing.T) {
 	}
 	ec := pt.addBucket(200, plBckOpts{})
 	tlog.Logfln("EC encode %s", ec.m.bck.String())
-	xid, err = api.SetBucketProps(pt.bp, ec.m.bck, &cmn.BpropsToSet{EC: &cmn.ECConfToSet{
+	xid, err = tools.SetBucketProps(pt.bp, ec.m.bck, &cmn.BpropsToSet{EC: &cmn.ECConfToSet{
 		Enabled: apc.Ptr(true), DataSlices: apc.Ptr(1), ParitySlices: apc.Ptr(1), ObjSizeLimit: apc.Ptr[int64](0),
 	}})
 	tassert.CheckFatal(t, err)
@@ -633,7 +633,7 @@ func TestPlacementWeightsJobs(t *testing.T) {
 	ec.ec = true
 	pt.verify(false)
 	for _, weighting := range []string{cmn.WeightingUniform, ""} {
-		xid, err = api.SetBucketProps(pt.bp, ec.m.bck, &cmn.BpropsToSet{
+		xid, err = tools.SetBucketProps(pt.bp, ec.m.bck, &cmn.BpropsToSet{
 			Placement: &cmn.PlacementConfToSet{Weighting: apc.Ptr(weighting)},
 		})
 		tassert.CheckFatal(t, err)
@@ -1001,7 +1001,7 @@ func setPlacementWeights(tb testing.TB, bp api.BaseParams, weights map[string]in
 				tsi.SetPlacementWeight(w)
 			}
 		}
-		return api.SetPlacementWeights(bp, smap)
+		return tools.SetPlacementWeights(bp, smap)
 	})
 }
 
@@ -1173,7 +1173,7 @@ func (pt *plTest) dropBucket(b *plBucket) {
 // empty the override bucket and reset its policy: clearing target weights is rejected while any bucket has an override
 func (pt *plTest) resetUniform(b *plBucket) {
 	b.m.del()
-	xid, err := api.SetBucketProps(pt.bp, b.m.bck, &cmn.BpropsToSet{Placement: &cmn.PlacementConfToSet{Weighting: apc.Ptr("")}})
+	xid, err := tools.SetBucketProps(pt.bp, b.m.bck, &cmn.BpropsToSet{Placement: &cmn.PlacementConfToSet{Weighting: apc.Ptr("")}})
 	tassert.CheckFatal(pt.t, err)
 	tools.WaitForRebalanceByID(pt.t, pt.bp, xid)
 	pt.dropBucket(b)

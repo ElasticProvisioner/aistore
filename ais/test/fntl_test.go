@@ -144,7 +144,7 @@ func TestFntlRebalanceUnresolved(t *testing.T) {
 	// cleanup guard, this peer passes CheckEq and authorizes source removal.
 	fntlPut(t, bp, bck, shortName, data)
 	args := &xact.ArgsMsg{Kind: apc.ActRebalance, Flags: xact.FlagRemoveMisplaced}
-	xid, err := api.StartXaction(bp, args, "")
+	xid, err := tools.StartRebalance(bp, args, "")
 	tassert.CheckFatal(t, err)
 	tools.WaitForRebalanceByID(t, bp, xid)
 	snaps, err = api.QueryXactionSnaps(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActRebalance})

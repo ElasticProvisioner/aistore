@@ -561,7 +561,6 @@ func TestRechunkWhenRebRes(t *testing.T) {
 
 	// Trigger rebalance right before attempting rechunk
 	rebID := m.stopMaintenance(target)
-	tlog.Logfln("Rebalance started with ID: %s", rebID)
 
 	xargs := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceStartTimeout}
 	_, err = api.WaitForSnaps(baseParams, &xargs, xargs.Started())
@@ -591,7 +590,7 @@ func TestRechunkWhenRebRes(t *testing.T) {
 	defer func() {
 		// Wait for rebalance to complete
 		args := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-		api.WaitForXaction(baseParams, &args)
+		tools.WaitForRebalance(baseParams, &args)
 	}()
 
 	// Try to start rechunk while rebalance is running - should fail immediately

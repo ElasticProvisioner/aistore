@@ -231,7 +231,7 @@ func propsRebalance(t *testing.T, proxyURL string, bck cmn.Bck, objects map[stri
 	removeTarget, _ := smap.GetRandTarget()
 
 	args := &apc.ActValRmNode{DaemonID: removeTarget.ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(baseParams, args)
+	_, err := tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	smap, err = tools.WaitForClusterState(
 		proxyURL,
@@ -246,7 +246,7 @@ func propsRebalance(t *testing.T, proxyURL string, bck cmn.Bck, objects map[stri
 	newobjs := propsUpdateObjects(t, proxyURL, bck, objects, msg, versionEnabled, cksumType)
 
 	args = &apc.ActValRmNode{DaemonID: removeTarget.ID()}
-	rebID, err := api.StopMaintenance(baseParams, args)
+	rebID, err := tools.StopMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	_, err = tools.WaitForClusterState(
 		proxyURL,

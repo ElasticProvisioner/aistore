@@ -26,6 +26,7 @@ import (
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/jsp"
 	"github.com/NVIDIA/aistore/cmn/k8s"
@@ -95,7 +96,7 @@ func RestoreTarget(t *testing.T, proxyURL string, target *meta.Snode) (rebID str
 	smap := GetClusterMap(t, proxyURL)
 	tlog.Logfln("Joining target %s (current %s)", target.StringEx(), smap.StringEx())
 	val := &apc.ActValRmNode{DaemonID: target.ID()}
-	rebID, err := api.StopMaintenance(BaseAPIParams(proxyURL), val)
+	rebID, err := StopMaintenance(BaseAPIParams(proxyURL), val)
 	tassert.CheckFatal(t, err)
 	newSmap, err = WaitForClusterState(
 		proxyURL,
@@ -115,32 +116,53 @@ func PromptWaitOnHerr(herr *cmn.ErrHTTP) {
 	time.Sleep(sleep)
 }
 
-func StartMaintenance(bp api.BaseParams, actValue *apc.ActValRmNode) (xid string, err error) {
-	xid, err = api.StartMaintenance(bp, actValue)
-	if err == nil {
-		return
-	}
-	herr, ok := err.(*cmn.ErrHTTP)
-	if !ok {
-		return
-	}
-	if herr.TypeCode != "ErrLimitedCoexistence" {
-		return
-	}
+// start maintenance and log rebalance ID, if any
+func StartMaintenance(bp api.BaseParams, actValue *apc.ActValRmNode) (string, error) {
+	xid, err := api.StartMaintenance(bp, actValue)
+	return logRebID(bp, xid, err)
+}
 
-	PromptWaitOnHerr(herr)
-	return api.StartMaintenance(bp, actValue)
+// stop maintenance and log rebalance ID, if any
+func StopMaintenance(bp api.BaseParams, actValue *apc.ActValRmNode) (string, error) {
+	xid, err := api.StopMaintenance(bp, actValue)
+	return logRebID(bp, xid, err)
+}
+
+// start rebalance and log its ID
+func StartRebalance(bp api.BaseParams, args *xact.ArgsMsg, extra string) (string, error) {
+	debug.Assert(args.Kind == apc.ActRebalance)
+	xid, err := api.StartXaction(bp, args, extra)
+	return logRebID(bp, xid, err)
 }
 
 func ClearMaintenance(bp api.BaseParams, tsi *meta.Snode) {
 	val := &apc.ActValRmNode{DaemonID: tsi.ID(), SkipRebalance: true}
 	// it can fail if the node is not under maintenance but it is OK
-	_, _ = api.StopMaintenance(bp, val)
+	_, _ = StopMaintenance(bp, val)
 }
 
-// TODO: to handle ErrLimitedCoexistence add PromptWaitOnHerr + retry
-func DecommissionNode(bp api.BaseParams, actValue *apc.ActValRmNode) (xid string, err error) {
-	return api.DecommissionNode(bp, actValue)
+// decommission node(s) and log rebalance ID, if any
+func DecommissionNode(bp api.BaseParams, actValue *apc.ActValRmNode) (string, error) {
+	xid, err := api.DecommissionNode(bp, actValue)
+	return logRebID(bp, xid, err)
+}
+
+// set placement weights and log rebalance ID, if any
+func SetPlacementWeights(bp api.BaseParams, smap *meta.Smap) (string, error) {
+	xid, err := api.SetPlacementWeights(bp, smap)
+	return logRebID(bp, xid, err)
+}
+
+// set bucket props and log rebalance ID, if any
+func SetBucketProps(bp api.BaseParams, bck cmn.Bck, props *cmn.BpropsToSet) (string, error) {
+	xid, err := api.SetBucketProps(bp, bck, props)
+	return logRebID(bp, xid, err)
+}
+
+// reset bucket props and log rebalance ID, if any
+func ResetBucketProps(bp api.BaseParams, bck cmn.Bck) (string, error) {
+	xid, err := api.ResetBucketProps(bp, bck)
+	return logRebID(bp, xid, err)
 }
 
 func RandomProxyURL(ts ...*testing.T) (url string) {
@@ -560,6 +582,7 @@ func _shutdownNode(bp api.BaseParams, node *meta.Snode) (pid int, cmd RestoreCmd
 
 	actValue := &apc.ActValRmNode{DaemonID: daemonID}
 	rebID, err = api.ShutdownNode(bp, actValue)
+	logRebID(bp, rebID, err)
 
 	return pid, cmd, rebID, err
 }
@@ -902,6 +925,7 @@ func _joinCluster(proxyURL string, node *meta.Snode, timeout time.Duration) (reb
 	if rebID, _, err = api.JoinCluster(bp, node, 0 /*node flags*/); err != nil {
 		return
 	}
+	logRebID(bp, rebID, nil)
 
 	// If node is already in cluster we should not wait for map version
 	// sync because update will not be scheduled

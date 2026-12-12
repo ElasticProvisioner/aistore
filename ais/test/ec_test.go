@@ -1796,7 +1796,7 @@ func TestECEmergencyTargetForSlices(t *testing.T) {
 	_, removedTarget := tools.RmTargetSkipRebWait(t, proxyURL, o.smap)
 	defer func() {
 		val := &apc.ActValRmNode{DaemonID: removedTarget.ID()}
-		rebID, err := api.StopMaintenance(baseParams, val)
+		rebID, err := tools.StopMaintenance(baseParams, val)
 		tassert.CheckError(t, err)
 		tools.WaitForRebalanceByID(t, baseParams, rebID)
 	}()
@@ -2179,7 +2179,7 @@ func ecOnlyRebalance(t *testing.T, o *ecOptions, proxyURL string, bck cmn.Bck) {
 	removedTarget, err := o.smap.GetRandTarget()
 	tassert.CheckFatal(t, err)
 	args := &apc.ActValRmNode{DaemonID: removedTarget.ID()}
-	rebID, err := api.StartMaintenance(baseParams, args)
+	rebID, err := tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	defer func() {
 		rebID, _ := tools.RestoreTarget(t, proxyURL, removedTarget)
@@ -2354,7 +2354,7 @@ func ecAndRegularRebalance(t *testing.T, o *ecOptions, proxyURL string, bckReg, 
 
 	tlog.Logfln("Put %s in maintenance (no rebalance)", tgtLost.StringEx())
 	args := &apc.ActValRmNode{DaemonID: tgtLost.ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(baseParams, args)
+	_, err := tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 
 	_, err = tools.WaitForClusterState(proxyURL, "target removed",
@@ -2365,7 +2365,7 @@ func ecAndRegularRebalance(t *testing.T, o *ecOptions, proxyURL string, bckReg, 
 	defer func() {
 		if !registered {
 			args := &apc.ActValRmNode{DaemonID: tgtLost.ID()}
-			rebID, err := api.StopMaintenance(baseParams, args)
+			rebID, err := tools.StopMaintenance(baseParams, args)
 			tassert.CheckError(t, err)
 			tools.WaitForRebalanceByID(t, baseParams, rebID)
 		}
@@ -2408,7 +2408,7 @@ func ecAndRegularRebalance(t *testing.T, o *ecOptions, proxyURL string, bckReg, 
 
 	tlog.Logfln("Take %s out of maintenance mode ...", tgtLost.StringEx())
 	args = &apc.ActValRmNode{DaemonID: tgtLost.ID()}
-	rebID, err := api.StopMaintenance(baseParams, args)
+	rebID, err := tools.StopMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	registered = true
 	tools.WaitForRebalanceByID(t, baseParams, rebID)
@@ -2498,7 +2498,7 @@ func ecAndRegularUnregisterWhileRebalancing(t *testing.T, o *ecOptions, bckEC cm
 
 	tlog.Logfln("Put %s in maintenance (no rebalance)", tgtLost.StringEx())
 	args := &apc.ActValRmNode{DaemonID: tgtLost.ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(baseParams, args)
+	_, err := tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	_, err = tools.WaitForClusterState(proxyURL, "target removed",
 		smap.Version, smap.CountActivePs(), smap.CountActiveTs()-1)
@@ -2511,7 +2511,7 @@ func ecAndRegularUnregisterWhileRebalancing(t *testing.T, o *ecOptions, bckEC cm
 	defer func() {
 		if !registered {
 			args := &apc.ActValRmNode{DaemonID: tgtLost.ID()}
-			rebID, err := api.StopMaintenance(baseParams, args)
+			rebID, err := tools.StopMaintenance(baseParams, args)
 			tassert.CheckError(t, err)
 			tools.WaitForRebalanceByID(t, baseParams, rebID)
 		}
@@ -2540,7 +2540,7 @@ func ecAndRegularUnregisterWhileRebalancing(t *testing.T, o *ecOptions, bckEC cm
 
 	tlog.Logfln("Take %s out of maintenance mode ...", tgtLost.StringEx())
 	args = &apc.ActValRmNode{DaemonID: tgtLost.ID()}
-	_, err = api.StopMaintenance(baseParams, args)
+	_, err = tools.StopMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	registered = true
 
@@ -2576,11 +2576,11 @@ func ecAndRegularUnregisterWhileRebalancing(t *testing.T, o *ecOptions, bckEC cm
 
 	tlog.Logfln("Put %s in maintenance", tgtGone.StringEx())
 	args = &apc.ActValRmNode{DaemonID: tgtGone.ID()}
-	rebID, err := api.StartMaintenance(baseParams, args)
+	rebID, err := tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	defer func() {
 		args = &apc.ActValRmNode{DaemonID: tgtGone.ID()}
-		rebID, _ := api.StopMaintenance(baseParams, args)
+		rebID, _ := tools.StopMaintenance(baseParams, args)
 		tools.WaitForRebalanceByID(t, baseParams, rebID)
 	}()
 
