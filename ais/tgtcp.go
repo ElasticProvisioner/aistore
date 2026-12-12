@@ -1004,12 +1004,13 @@ func (t *target) receiveRMD(newRMD *rebMD, msg *actMsgExt) error {
 		}
 	}
 	if !t.regstate.disabled.Load() {
+		oxid := xact.RebID2S(rmd.Version)
+		// already committed cluster-wide (primary persists before metasync)
+		t.owner.rmd.put(newRMD)
 		if self.InMaintPostReb() {
 			// already evacuated; record the generation without starting it
-			t.owner.rmd.put(newRMD)
 			return nil
 		}
-		oxid := xact.RebID2S(rmd.Version)
 		t._runRe(newRMD, msg, smap, oxid)
 		return nil
 	}
@@ -1028,12 +1029,13 @@ func (t *target) receiveRMD(newRMD *rebMD, msg *actMsgExt) error {
 	return nil
 }
 
+// start rebalance via one of the supported flows; launch only: must NOT fail or block
+// (rmd.put done; metasync won't retry an already recorded RMD)
 func (t *target) _runRe(newRMD *rebMD, msg *actMsgExt, smap *smapX, oxid string) {
-	const tag = "rebalance["
 	var (
 		nxid    = xact.RebID2S(newRMD.Version)
-		tname   = t.String()
-		extArgs = reb.ExtArgs{
+		xname   = "rebalance[" + nxid + "]"
+		extArgs = &reb.ExtArgs{
 			Notif: &xact.NotifXact{
 				Base: nl.Base{When: core.UponTerm, Dsts: []string{equalIC}, F: t.notifyTerm},
 			},
@@ -1043,98 +1045,88 @@ func (t *target) _runRe(newRMD *rebMD, msg *actMsgExt, smap *smapX, oxid string)
 		}
 	)
 	if msg.UUID != nxid && msg.UUID != "" {
-		nlog.Warningln(tag, msg.UUID, "vs", nxid)
+		nlog.Warningln(t.String(), xname, "vs", msg.UUID)
 	}
 
-	// 1. by user aka admin ======================================
-	if msg.Action == apc.ActRebalance {
-		xname := tag + msg.UUID + "]"
+	switch msg.Action {
+	// 1. by user aka admin
+	case apc.ActRebalance:
+		t._runReUser(msg, nxid, xname, smap, extArgs)
 
-		xargs, prefix := msg.rebalanceArgs(nxid)
-		extArgs.Bck = (*meta.Bck)(&xargs.Bck)
-		extArgs.Prefix, extArgs.Flags = prefix, xargs.Flags
-
-		// fork: cleanup mode piggy-backs on rebalance lifecycle but is not a migration
-		if extArgs.Flags&xact.FlagRemoveMisplaced != 0 {
-			nlog.Infoln(tname, "starting user-requested cleanup", xname, nxid)
-			go t.reb.RunCleanup(&smap.Smap, &extArgs, xargs.Force)
-			return
+	// 2. membership action => metasync(newRMD)
+	case apc.ActStartMaintenance, apc.ActDecommissionNode, apc.ActShutdownNode, apc.ActRmNodeUnsafe:
+		var (
+			opts apc.ActValRmNode
+			s    string
+		)
+		err := cos.MorphMarshal(msg.Value, &opts)
+		debug.AssertNoErr(err) // unlikely
+		if sids, errV := opts.GetIDs(); errV == nil && slices.Contains(sids, t.SID()) {
+			s = " (to subsequently deactivate or remove _this_ target)"
 		}
+		nlog.Infoln(t.String(), "starting", msg.String(), "-triggered", xname, s, opts)
+		// (##b)
+		go t.reb.Run(&smap.Smap, extArgs)
 
-		nlog.Infoln(tname, "starting user-requested", xname, nxid)
+	// 3. "pure" metasync(newRMD) w/ no action
+	default:
+		t._runReRMD(xname, smap, extArgs)
+	}
+}
 
+// user-requested rebalance or cleanup
+func (t *target) _runReUser(msg *actMsgExt, nxid, xname string, smap *smapX, extArgs *reb.ExtArgs) {
+	xargs, prefix := msg.rebalanceArgs(nxid)
+	extArgs.Bck = (*meta.Bck)(&xargs.Bck)
+	extArgs.Prefix, extArgs.Flags = prefix, xargs.Flags
+
+	// fork: cleanup mode piggy-backs on rebalance lifecycle but is not a migration
+	if extArgs.Flags&xact.FlagRemoveMisplaced != 0 {
+		nlog.Infoln(t.String(), "starting user-requested cleanup", xname)
+		go t.reb.RunCleanup(&smap.Smap, extArgs, xargs.Force)
+	} else {
+		nlog.Infoln(t.String(), "starting user-requested", xname)
 		// (##a)
-		go t.reb.Run(&smap.Smap, &extArgs)
+		go t.reb.Run(&smap.Smap, extArgs)
+	}
+}
+
+// RMD with no action - double-check with cluster config
+func (t *target) _runReRMD(xname string, smap *smapX, extArgs *reb.ExtArgs) {
+	config := cmn.GCO.Get()
+	debug.Func(func() {
+		debug.Assert(config.Version > 0 && config.UUID == smap.UUID, config.String(), " vs ", smap.StringEx())
+	})
+
+	if config.Rebalance.Enabled {
+		nlog.Infoln(t.String(), "starting", xname)
+		// (##c)
+		go t.reb.Run(&smap.Smap, extArgs)
 		return
 	}
 
-	// 2. by RMD ======================================
-	xname := tag + nxid + "]"
-
-	debug.Assert(extArgs.Flags&xact.FlagRemoveMisplaced == 0,
-		"cleanup mode is user-initiated only; got it via RMD-driven action:", msg.Action)
-
-	switch msg.Action {
-	// 2.1. membership action => metasync(newRMD)
-	case apc.ActStartMaintenance, apc.ActDecommissionNode, apc.ActShutdownNode, apc.ActRmNodeUnsafe:
-		var opts apc.ActValRmNode
-		if err := cos.MorphMarshal(msg.Value, &opts); err != nil {
-			debug.AssertNoErr(err) // unlikely
+	runtime.Gosched()
+	go func() {
+		smap := t.owner.smap.get()
+		if smap.GetNode(t.SID()) == nil {
+			nlog.Errorf(fmtSelfNotPresent, t, smap.StringEx())
 			return
 		}
-		var (
-			s         string
-			sids, err = opts.GetIDs()
-		)
-		debug.AssertNoErr(err) // checked by primary (and api/cluster)
-		if slices.Contains(sids, t.SID()) {
-			s = " (to subsequently deactivate or remove _this_ target)"
-		}
-		nlog.Infoln(tname, "starting", msg.String(), "-triggered", xname, s, opts)
-		// (##b)
-		go t.reb.Run(&smap.Smap, &extArgs)
-
-	// 2.2. "pure" metasync(newRMD) w/ no action - double-check with cluster config ---------------------------------
-	default:
 		config := cmn.GCO.Get()
-		debug.Func(func() {
-			debug.Assert(config.Version > 0 && config.UUID == smap.UUID, config.String(), " vs ", smap.StringEx())
-		})
-
-		if config.Rebalance.Enabled {
-			nlog.Infoln(tname, "starting", xname)
-			// (##c)
-			go t.reb.Run(&smap.Smap, &extArgs)
-		} else {
-			runtime.Gosched()
-
-			go func() {
-				smap := t.owner.smap.get()
-				if smap.GetNode(t.SID()) == nil {
-					nlog.Errorf(fmtSelfNotPresent, t, smap.StringEx())
-					return
-				}
-				config := cmn.GCO.Get()
-				if !config.Rebalance.Enabled {
-					//
-					// NOTE: trusting local copy of the config, _not_ checking with primary via reqHealth()
-					//
-					nlog.Warningln(tname, "not starting", xname, "- disabled in the", config.String())
-					return
-				}
-
-				// (##d)
-				nlog.Infoln(tname, "starting", xname)
-				t.reb.Run(&smap.Smap, &extArgs)
-			}()
+		if !config.Rebalance.Enabled {
+			//
+			// NOTE: trusting local copy of the config, _not_ checking with primary via reqHealth()
+			//
+			nlog.Warningln(t.String(), "not starting", xname, "- disabled in the", config.String())
+			return
 		}
-	}
 
-	t.owner.rmd.put(newRMD)
+		// (##d)
+		nlog.Infoln(t.String(), "starting", xname)
+		t.reb.Run(&smap.Smap, extArgs)
+	}()
 }
 
-// Metasync may substitute a newer RMD while retaining an older action payload.
-// Apply a scope or cleanup flag only to its own generation; otherwise migrate globally.
 func (msg *actMsgExt) rebalanceArgs(xid string) (args xact.ArgsMsg, prefix string) {
 	if msg.UUID == xid && msg.Value != nil {
 		if err := cos.MorphMarshal(msg.Value, &args); err == nil {

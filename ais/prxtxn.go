@@ -593,7 +593,7 @@ func (p *proxy) bmodSetProps(ctx *bmdModifier, clone *bucketMD) (err error) {
 	if replace {
 		// Reserve and persist the rebalance generation before committing BMD.
 		// The final callback installs the listener and distributes both together.
-		ctx.rmdCtx = &rmdModifier{
+		rmdCtx := &rmdModifier{
 			pre: func(_ *rmdModifier, rmd *rebMD) {
 				rmd.inc()
 				rmd.PlacementBMDVersion = clone.version()
@@ -601,9 +601,10 @@ func (p *proxy) bmodSetProps(ctx *bmdModifier, clone *bucketMD) (err error) {
 			p: p, limited: true, bck: bck.Bucket(),
 			smapCtx: &smapModifier{smap: smap, msg: ctx.msg},
 		}
-		if _, err := p.owner.rmd.modify(ctx.rmdCtx); err != nil {
+		if _, err := p.owner.rmd.modify(rmdCtx); err != nil {
 			return fmt.Errorf("failed to persist rebalance metadata (bucket properties unchanged): %w", err)
 		}
+		ctx.rmdCtx = rmdCtx
 	}
 	return nil
 }
