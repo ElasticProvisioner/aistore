@@ -93,10 +93,10 @@ func TestFastRejoin(t *testing.T) {
 		if scoped {
 			args.Bck = m.bck
 		}
-		xid, err := api.StartXaction(bp, &args, "")
+		xid, err := tools.StartRebalance(bp, &args, "")
 		tassert.CheckFatal(t, err)
 		tools.WaitForRebalanceByID(t, bp, xid)
-		tlog.Logfln("scoped=%t: %s completed", scoped, xid)
+		tlog.Logfln("scoped=%t: waited for rebalance[%s]", scoped, xid)
 
 		// 3. crash and restart
 		smap := tools.GetClusterMap(t, bp.URL)
@@ -198,7 +198,7 @@ func TestRejoinMissingRestartMarker(t *testing.T) {
 		}
 	}
 	args := xact.ArgsMsg{Kind: apc.ActRebalance}
-	xid, err := api.StartXaction(bp, &args, "")
+	xid, err := tools.StartRebalance(bp, &args, "")
 	tassert.CheckFatal(t, err)
 	tools.WaitForRebalanceByID(t, bp, xid)
 	smap := tools.GetClusterMap(t, bp.URL)
@@ -216,7 +216,7 @@ func TestRejoinMissingRestartMarker(t *testing.T) {
 		if t.Failed() {
 			tassert.CheckError(t, tools.WaitNodeReady(tsi.URL(cmn.NetPublic)))
 			// supersede any replayed generation before the next test
-			cleanupID, err := api.StartXaction(bp, &args, "")
+			cleanupID, err := tools.StartRebalance(bp, &args, "")
 			if err != nil {
 				tassert.CheckError(t, err)
 			} else {
@@ -378,7 +378,8 @@ func TestJoinBackendOnDemandRefreshedBMD(t *testing.T) {
 			bck := cmn.Bck{Name: "join-bmd-refresh-" + cos.GenTie(), Provider: apc.AIS}
 			tools.CreateBucket(t, proxyURL, bck, nil, true)
 			observer := newJoinBMDTarget(t, bp, "5.3", true)
-			_, _, err := api.JoinCluster(bp, observer.si, 0)
+			joinedRebID, _, err := api.JoinCluster(bp, observer.si, 0)
+			tools.LogRebalanceID(joinedRebID, err)
 			tassert.CheckFatal(t, err)
 			joiner := newJoinBMDTarget(t, bp, tc.version, false)
 			joined, updated, disabled := make(chan error, 1), make(chan error, 1), make(chan error, 1)
@@ -469,7 +470,8 @@ func (target *joinBMDTarget) pauseGFN() {
 }
 
 func (target *joinBMDTarget) join(bp api.BaseParams, result chan<- error) {
-	_, _, err := api.JoinCluster(bp, target.si, 0)
+	joinedRebID, _, err := api.JoinCluster(bp, target.si, 0)
+	tools.LogRebalanceID(joinedRebID, err)
 	result <- err
 }
 

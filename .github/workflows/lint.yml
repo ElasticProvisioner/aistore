@@ -29,7 +29,8 @@ jobs:
         uses: golangci/golangci-lint-action@v9
         with:
           # NOTE: See `lint-update-ci` target in Makefile.
-          version: v2.14.0
+          version: v2.15.0
+          install-mode: goinstall
           args: --timeout=30m
 
       - name: Lint go

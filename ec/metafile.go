@@ -75,7 +75,7 @@ func LoadMetadata(fqn string) (*Metadata, error) {
 }
 
 func MetaFromReader(reader io.Reader, size int64) (*Metadata, error) {
-	b, err := cos.ReadAllN(reader, size)
+	b, err := cmn.ReadAllN(reader, size)
 	if err != nil {
 		return nil, err
 	}
@@ -275,6 +275,9 @@ func (c *generationClock) next(floor, now int64) int64 {
 	c.mu.Unlock()
 	return gen
 }
+
+// decode failure (vs I/O error)
+func IsErrDamagedMetafile(err error) bool { return errors.Is(err, errDamagedMetafile) }
 
 // called under the source rlock; I/O errors cannot silently reset the floor
 func nextGeneration(ctMeta *core.CT) (int64, error) {

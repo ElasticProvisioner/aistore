@@ -41,6 +41,7 @@ import (
 
 const unknownDaemonID = "unknown"
 
+// GET(what=bmd) query param: target => primary, to remove renamed bucket (see handlePendingRenamedLB)
 const whatRenamedLB = "renamedlb"
 
 const dfltControlChanCap = 48 // Smap listeners and metasync
@@ -123,6 +124,9 @@ type (
 		allAtOnce         bool           // launch every destination without the intra-cluster broadcast limit
 		ignoreMaintenance bool           // do not skip nodes in maintenance mode
 		noResults         bool           // ignore results
+
+		minVer  string                  // skip peers known to be older (see cmn.MinVer*)
+		nodeVer func(sid string) string // peer version lookup for minVer ("" if unknown)
 	}
 
 	networkHandler struct {
@@ -268,8 +272,13 @@ func freeBcastRes(results sliceResults) {
 // callResult //
 ////////////////
 
-func (res *callResult) read(body io.Reader, size int64) {
-	res.bytes, res.err = cos.ReadAllN(body, size)
+// intra: size comes from a cluster peer (see htrun.call)
+func (res *callResult) read(body io.Reader, size int64, intra bool) {
+	if intra {
+		res.bytes, res.err = cmn.ReadAllIntra(body, size)
+	} else {
+		res.bytes, res.err = cmn.ReadAllN(body, size)
+	}
 }
 
 func (res *callResult) jread(body io.Reader) {
@@ -698,7 +707,7 @@ func (c *getMaxCii) do(si *meta.Snode, wg cos.WG, smap *smapX) {
 		}
 		if smap.UUID != "" {
 			// FATAL: cluster integrity error (cie)
-			cos.ExitLogf("%s: split-brain uuid [%s %s] vs %+v", ciError(10), c.h, smap.StringEx(), nsti.Smap)
+			cos.ExitLogf("%s: split-brain uuid [%s %s] vs %+v", ciError(cieMetadataUUID), c.h, smap.StringEx(), nsti.Smap)
 		}
 	}
 	c.mu.Lock()

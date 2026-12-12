@@ -199,14 +199,31 @@ func (r *XactTCO) Snap() (snap *core.Snap) {
 	return snap
 }
 
-func (r *XactTCO) BeginMsg(msg *cmn.TCOMsg) {
+func (r *XactTCO) BeginMsg(msg *cmn.TCOMsg) error {
 	wi := &tcowi{r: r, msg: msg}
 	r.pend.mtx.Lock()
+	defer r.pend.mtx.Unlock()
 
+	if !r.IsRunning() {
+		return cmn.NewErrAborted(r.Base.Name(), "stopping", nil)
+	}
 	r.pend.m[msg.TxnUUID] = wi
 	r.ctl.begin.Inc()
+	return nil
+}
 
+// abort one txn - one work item;
+// finish the entire x-tco only when no other txn (WI) has begun or committed
+func (r *XactTCO) TxnAbort(txnUUID string, err error) {
+	r.pend.mtx.Lock()
+	_, ok := r.pend.m[txnUUID]
+	delete(r.pend.m, txnUUID)
+	fin := ok && r.ctl.begin.Dec() == 0 && r.SetStopping()
 	r.pend.mtx.Unlock()
+
+	if fin {
+		r.streamingX.TxnAbort(err)
+	}
 }
 
 func (r *XactTCO) ContMsg(msg *cmn.TCOMsg) {
@@ -343,7 +360,9 @@ outer:
 			break outer
 		}
 	}
-	r.DemandBase.Stop() // prevent new requests from reusing this xaction
+	r.pend.mtx.Lock()
+	r.DemandBase.Stop() // (serialize with BeginMsg)
+	r.pend.mtx.Unlock()
 
 	if r.p.dm != nil {
 		r.sntl.closeDM(r.p.dm)

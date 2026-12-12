@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -169,6 +170,34 @@ func TestCreateNbiSimple(t *testing.T) {
 	herr := cmn.AsErrHTTP(err)
 	tassert.Fatalf(t, herr != nil && herr.Status == http.StatusBadRequest,
 		"LsCached with LsNBI must be rejected, got: %v", err)
+
+	t.Run("rm-missing", func(t *testing.T) {
+		invName := "inv-missing-" + cos.GenTie()
+		err := api.DestroyNBI(bp, m.bck, invName)
+		tassert.Fatalf(t, cmn.IsStatusNotFound(err), "rm of missing inventory %q: expecting 'not found', got: %v", invName, err)
+	})
+
+	t.Run("rm-partial", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal, MinTargets: 2})
+		var (
+			r       = &_nbiReplace{m: m, bp: bp}
+			invName = "inv-partial-" + cos.GenTie()
+			sysBck  = meta.SysBckNBI().Bucket()
+			objName = r.sysObjName(t, invName)
+		)
+		r.create(t, invName)
+		smap := tools.GetClusterMap(t, bp.URL)
+		for _, tsi := range smap.Tmap {
+			if smap.InMaintOrDecomm(tsi.ID()) {
+				continue
+			}
+			tassert.CheckFatal(t, os.Remove(fntlTargetFQN(t, bp, tsi, *sysBck, objName)))
+			break
+		}
+		tassert.CheckFatal(t, api.DestroyNBI(bp, m.bck, invName))
+		err := api.DestroyNBI(bp, m.bck, invName)
+		tassert.Fatalf(t, cmn.IsStatusNotFound(err), "second rm of inventory %q: expecting 'not found', got: %v", invName, err)
+	})
 }
 
 func TestCreateNbiAbort(t *testing.T) {
@@ -203,7 +232,9 @@ func TestCreateNbiAbort(t *testing.T) {
 
 		tassert.CheckFatal(t, api.AbortXaction(bp, &xact.ArgsMsg{ID: xid}))
 		waitLsoCtxAborted(t, bp, xid, apc.ActCreateNBI, nat)
-		tassert.CheckFatal(t, api.DestroyNBI(bp, b.bck, invName))
+		if err := api.DestroyNBI(bp, b.bck, invName); !cmn.IsStatusNotFound(err) {
+			tassert.CheckFatal(t, err)
+		}
 	})
 
 	t.Run("cleanup", func(t *testing.T) {
@@ -1465,8 +1496,6 @@ func _checkNames(t *testing.T, exp, got []string, after, via string) {
 
 // create-inventory --force (remove and replace an existing inventory)
 func TestInventoryReplace(t *testing.T) {
-	// TODO -- FIXME: invalidate proxy-cached pages when an inventory is replaced.
-	t.Skipf("skipping %s: inventory replacement requires a focused page-cache fix", t.Name())
 	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: cliBck})
 
 	var (
@@ -1542,6 +1571,31 @@ func TestInventoryReplace(t *testing.T) {
 		}
 	})
 
+	t.Run("rm-corrupted-version", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
+		invName := "inv-rm-ver-" + cos.GenTie()
+		r.create(t, invName)
+		tassert.Fatalf(t, len(r.chunks(t, invName)) > 0, "inventory %q: expecting chunks", invName)
+		sysBck, objName := meta.SysBckNBI().Bucket(), r.sysObjName(t, invName)
+		for _, tsi := range tools.GetClusterMap(t, r.bp.URL).Tmap {
+			if tsi.InMaintOrDecomm() {
+				continue
+			}
+			fqn := fntlTargetFQN(t, r.bp, tsi, *sysBck, objName)
+			buf, err := fs.GetXattr(fqn, fs.XattrNBI)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, len(buf) > 0, "inventory %q: missing NBI metadata", invName)
+			buf[0]++ // unsupported version; the remaining metadata still unpacks
+			tassert.CheckFatal(t, fs.SetXattr(fqn, fs.XattrNBI, buf))
+		}
+
+		tassert.CheckFatal(t, api.DestroyNBI(r.bp, r.m.bck, invName))
+		chunks := r.chunks(t, invName)
+		tassert.Fatalf(t, len(chunks) == 0, "inventory %q: %d chunks left after rm: %v", invName, len(chunks), chunks)
+		err := api.DestroyNBI(r.bp, r.m.bck, invName)
+		tassert.Fatalf(t, cmn.IsStatusNotFound(err), "second rm of inventory %q: expecting 'not found', got: %v", invName, err)
+	})
+
 	t.Run("show-partly-corrupted", func(t *testing.T) {
 		tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal, MinTargets: 2})
 		invName := "inv-partly-" + cos.GenTie()
@@ -1562,7 +1616,8 @@ func TestInventoryReplace(t *testing.T) {
 		other := invName + ".12345678"
 		r.create(t, other)
 
-		tassert.CheckFatal(t, api.DestroyNBI(r.bp, r.m.bck, invName))
+		err := api.DestroyNBI(r.bp, r.m.bck, invName)
+		tassert.Fatalf(t, cmn.IsStatusNotFound(err), "rm of missing inventory %q: expecting 'not found', got: %v", invName, err)
 		r.listAll(t, other)
 	})
 
@@ -1597,6 +1652,105 @@ func TestInventoryReplace(t *testing.T) {
 		r.create(t, invName)
 		r.listAll(t, invName)
 	})
+
+	primaryOwner := smap.CountActivePs() < 2
+	t.Run("terminate-rm", func(t *testing.T) {
+		invName := "inv-term-rm-" + cos.GenTie()
+		r.create(t, invName)
+		msg := r.startOwned(t, invName, smap, primaryOwner)
+		tassert.CheckFatal(t, api.DestroyNBI(r.bp, r.m.bck, invName))
+		r.checkTerm(t, invName, msg, "'not found'", cmn.IsStatusNotFound)
+	})
+	t.Run("terminate-force", func(t *testing.T) {
+		oldInv, newInv := "inv-term-old-"+cos.GenTie(), "inv-term-new-"+cos.GenTie()
+		r.create(t, oldInv)
+		msg := r.startOwned(t, oldInv, smap, primaryOwner)
+		r.create(t, newInv)
+		r.checkTerm(t, oldInv, msg, "'not found'", cmn.IsStatusNotFound)
+	})
+	t.Run("terminate-same-name", func(t *testing.T) {
+		invName := "inv-term-same-" + cos.GenTie()
+		r.create(t, invName)
+		msg := r.startOwned(t, invName, smap, primaryOwner)
+		r.create(t, invName)
+		r.checkTerm(t, invName, msg, "'gone'", cmn.IsStatusGone)
+		r.listAll(t, invName)
+	})
+	t.Run("terminate-evict", func(t *testing.T) {
+		invName := "inv-term-evict-" + cos.GenTie()
+		r.create(t, invName)
+		msg := r.startOwned(t, invName, smap, primaryOwner)
+		tools.EvictRemoteBucket(t, r.bp.URL, m.bck, false /*keepMD*/)
+		r.checkTerm(t, invName, msg, "'not found'", cmn.IsStatusNotFound)
+	})
+}
+
+func TestInventoryListAbort(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: cliBck})
+
+	var (
+		smap = tools.GetClusterMap(t, tools.GetPrimaryURL())
+		m    = &ioContext{
+			t:      t,
+			num:    12*smap.CountActiveTs() + 1,
+			bck:    cliBck,
+			prefix: "nbi-abort-" + cos.GenTie() + "/",
+		}
+		r       = &_nbiReplace{m: m, bp: tools.BaseAPIParams()}
+		invName = "inv-abort-" + cos.GenTie()
+	)
+	_nbiIniCln(t, m.bck)
+	m.init(true /*cleanup*/)
+	m.remotePuts(true /*evict*/)
+	r.create(t, invName)
+
+	owners := []bool{true}
+	if smap.CountActivePs() >= 2 {
+		owners = append(owners, false)
+	}
+	for _, primaryOwner := range owners {
+		t.Run(fmt.Sprintf("by-uuid/primary-owner=%t", primaryOwner), func(t *testing.T) {
+			msg := r.startOwned(t, invName, smap, primaryOwner)
+			tassert.CheckFatal(t, api.AbortXaction(r.bp, &xact.ArgsMsg{ID: msg.UUID, Kind: apc.ActList}))
+			r.checkAborted(t, invName, msg)
+		})
+	}
+	t.Run("by-kind-and-bucket", func(t *testing.T) {
+		msg := r.startOwned(t, invName, smap, smap.CountActivePs() < 2)
+		tassert.CheckFatal(t, api.AbortXaction(r.bp, &xact.ArgsMsg{Kind: apc.ActList, Bck: m.bck}))
+		r.checkAborted(t, invName, msg)
+	})
+	t.Run("after-target-idle", func(t *testing.T) {
+		msg := r.startOwned(t, invName, smap, smap.CountActivePs() < 2)
+		idle := tools.GetClusterConfig(t).Lso.IdleTime.D()
+		xargs := &xact.ArgsMsg{ID: msg.UUID, Kind: apc.ActList, Timeout: 3 * idle}
+		_, err := api.WaitForSnaps(r.bp, xargs, func(snaps xact.MultiSnap) (bool, bool, error) {
+			return allTargetsFinished(snaps, smap.CountActiveTs()), false, nil
+		})
+		tassert.CheckFatal(t, err)
+		tassert.CheckFatal(t, api.AbortXaction(r.bp, &xact.ArgsMsg{ID: msg.UUID, Kind: apc.ActList}))
+		r.checkAborted(t, invName, msg)
+	})
+	t.Run("live-listing", func(t *testing.T) {
+		msg := &apc.LsoMsg{Prefix: m.prefix, Props: apc.GetPropsName, PageSize: 4}
+		lst, err := api.ListObjectsPage(r.bp, m.bck, msg, api.ListArgs{})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, lst.ContinuationToken != "", "expecting more than one page")
+		tassert.CheckFatal(t, api.AbortXaction(r.bp, &xact.ArgsMsg{ID: msg.UUID, Kind: apc.ActList}))
+		_, err = api.ListObjectsPage(r.bp, m.bck, msg, api.ListArgs{})
+		herr := cmn.AsErrHTTP(err)
+		tassert.Fatalf(t, herr != nil && herr.TypeCode == "ErrAborted",
+			"listing %s (token %q) after the stop: expecting ErrAborted, got: %v", msg.UUID, msg.ContinuationToken, err)
+	})
+	t.Run("unknown-provider", func(t *testing.T) {
+		msg := r.startOwned(t, invName, smap, smap.CountActivePs() < 2)
+		err := api.AbortXaction(r.bp, &xact.ArgsMsg{Kind: apc.ActList, Bck: cmn.Bck{Provider: "unknown"}})
+		herr := cmn.AsErrHTTP(err)
+		tassert.Fatalf(t, herr != nil && herr.Status == http.StatusBadRequest && strings.Contains(herr.Message, "invalid backend provider"),
+			"expecting 400 invalid backend provider, got: %v", err)
+		_, err = r.list(msg, invName)
+		tassert.CheckFatal(t, err)
+	})
 }
 
 // TestInventoryReplace helpers
@@ -1612,6 +1766,47 @@ func (r *_nbiReplace) lsmsg() *apc.LsoMsg {
 func (r *_nbiReplace) list(msg *apc.LsoMsg, invName string) (*cmn.LsoRes, error) {
 	args := api.ListArgs{Header: http.Header{apc.HdrInvName: []string{invName}}}
 	return api.ListObjectsPage(r.bp, r.m.bck, msg, args)
+}
+
+// listing UUID owned by the primary or by another proxy
+func ownedUUID(t *testing.T, smap *meta.Smap, primaryOwner bool) string {
+	for {
+		uuid := cos.GenUUID()
+		owner, err := smap.HrwProxyTask(uuid)
+		tassert.CheckFatal(t, err)
+		if (owner.ID() == smap.Primary.ID()) == primaryOwner {
+			tlog.Logfln("listing %s: owner %s (primary %s)", uuid, owner.StringEx(), smap.Primary.StringEx())
+			return uuid
+		}
+	}
+}
+
+// start a multi-page listing owned by the primary or by another proxy
+func (r *_nbiReplace) startOwned(t *testing.T, invName string, smap *meta.Smap, primaryOwner bool) *apc.LsoMsg {
+	msg := r.lsmsg()
+	msg.UUID = ownedUUID(t, smap, primaryOwner)
+	lst, err := r.list(msg, invName)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, lst.ContinuationToken != "", "expecting more than one page")
+	return msg
+}
+
+func (r *_nbiReplace) checkAborted(t *testing.T, invName string, msg *apc.LsoMsg) {
+	r.checkTerm(t, invName, msg, "ErrAborted", func(err error) bool {
+		herr := cmn.AsErrHTTP(err)
+		return herr != nil && herr.TypeCode == "ErrAborted"
+	})
+	r.listAll(t, invName)
+}
+
+func (r *_nbiReplace) checkTerm(t *testing.T, invName string, msg *apc.LsoMsg, expect string, cond func(error) bool) {
+	retry := *msg
+	retry.ContinuationToken = ""
+	for _, lsmsg := range []*apc.LsoMsg{msg, &retry} {
+		token := lsmsg.ContinuationToken
+		_, err := r.list(lsmsg, invName)
+		tassert.Fatalf(t, cond(err), "listing %s (token %q): expecting %s, got: %v", msg.UUID, token, expect, err)
+	}
 }
 
 func (r *_nbiReplace) create(t *testing.T, invName string) {

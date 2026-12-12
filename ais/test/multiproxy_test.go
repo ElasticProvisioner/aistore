@@ -1411,7 +1411,7 @@ func icProxyMaintenance(t *testing.T) {
 		before := tools.GetClusterMap(t, bp.URL)
 		for _, psi := range proxies {
 			msg := &apc.ActValRmNode{DaemonID: psi.ID(), SkipRebalance: true}
-			_, err := api.StopMaintenance(bp, msg)
+			_, err := tools.StopMaintenance(bp, msg)
 			tassert.CheckError(t, err)
 		}
 		if before.CountActivePs() != origActive {
@@ -1467,7 +1467,8 @@ func icProxyNonElectable(t *testing.T) {
 			if node := before.GetProxy(psi.ID()); node == nil || !node.Flags.IsSet(meta.SnodeNonElectable) {
 				continue
 			}
-			_, _, err := api.JoinCluster(bp, psi, 0)
+			joinedRebID, _, err := api.JoinCluster(bp, psi, 0)
+			tools.LogRebalanceID(joinedRebID, err)
 			tassert.CheckError(t, err)
 			if err == nil {
 				_, err = tools.WaitForClusterState(bp.URL, "restore proxy electability", before.Version,
@@ -1477,7 +1478,8 @@ func icProxyNonElectable(t *testing.T) {
 		}
 	})
 	for _, psi := range proxies {
-		_, _, err := api.JoinCluster(bp, psi, meta.SnodeNonElectable)
+		joinedRebID, _, err := api.JoinCluster(bp, psi, meta.SnodeNonElectable)
+		tools.LogRebalanceID(joinedRebID, err)
 		tassert.CheckFatal(t, err)
 		smap, err = tools.WaitForClusterState(bp.URL, "proxy non-electable", smap.Version,
 			smap.CountActivePs(), smap.CountActiveTs())

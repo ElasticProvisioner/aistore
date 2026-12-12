@@ -161,7 +161,7 @@ func TestProxyFailbackAndReRegisterInParallel(t *testing.T) {
 	proxyURL := tools.RandomProxyURL(t)
 	bp := tools.BaseAPIParams(proxyURL)
 	xargs := xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true, Timeout: tools.RebalanceTimeout}
-	api.WaitForXaction(bp, &xargs)
+	tools.WaitForRebalance(bp, &xargs)
 
 	// Step 5.
 	m.ensureNoGetErrors()
@@ -244,7 +244,7 @@ func TestRegisterAndUnregisterTargetAndPutInParallel(t *testing.T) {
 	// Unregister target[0]
 	args := &apc.ActValRmNode{DaemonID: targets[0].ID(), SkipRebalance: true}
 	bp := tools.BaseAPIParams(m.proxyURL)
-	_, err := api.StartMaintenance(bp, args)
+	_, err := tools.StartMaintenance(bp, args)
 	tassert.CheckFatal(t, err)
 	tools.WaitForClusterState(
 		m.proxyURL,
@@ -423,7 +423,7 @@ func TestRebalanceAfterUnregisterAndReregister(t *testing.T) {
 	target0, target1 := targets[0], targets[1]
 	args := &apc.ActValRmNode{DaemonID: target0.ID(), SkipRebalance: true}
 	bp := tools.BaseAPIParams(m.proxyURL)
-	_, err := api.StartMaintenance(bp, args)
+	_, err := tools.StartMaintenance(bp, args)
 	tassert.CheckFatal(t, err)
 
 	_, err = tools.WaitForClusterState(
@@ -443,7 +443,7 @@ func TestRebalanceAfterUnregisterAndReregister(t *testing.T) {
 	// the first one starts.
 
 	tlog.Logfln("Take %s out of maintenance mode ...", target0.StringEx())
-	rebID0, err := api.StopMaintenance(bp, &apc.ActValRmNode{DaemonID: target0.ID()})
+	rebID0, err := tools.StopMaintenance(bp, &apc.ActValRmNode{DaemonID: target0.ID()})
 	tassert.CheckFatal(t, err)
 
 	// While that rebalance is running, a competing membership change must be
@@ -816,7 +816,7 @@ func TestMountpathDetachAll(t *testing.T) {
 	time.Sleep(time.Second)
 	tlog.Logfln("Wait for rebalance (triggered by %s leaving the cluster after having lost all mountpaths)", tname)
 	args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	api.WaitForXaction(bp, &args)
+	tools.WaitForRebalance(bp, &args)
 
 	// Check if mountpaths were actually removed
 	mountpaths, err := api.GetMountpaths(bp, target)
@@ -838,7 +838,7 @@ func TestMountpathDetachAll(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	tlog.Logfln("Wait for rebalance (when target %s that has previously lost all mountpaths joins back)", target.StringEx())
 	args = xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	api.WaitForXaction(bp, &args)
+	tools.WaitForRebalance(bp, &args)
 
 	tools.WaitForResilvering(t, bp, target)
 
@@ -960,7 +960,7 @@ func TestMountpathDisableAll(t *testing.T) {
 	ensureNoDisabledMountpaths(t, target, origMountpaths)
 
 	rebargs := xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true, Timeout: tools.RebalanceTimeout}
-	api.WaitForXaction(bp, &rebargs)
+	tools.WaitForRebalance(bp, &rebargs)
 
 	if len(origMountpaths.WaitingDD) != 0 || len(origMountpaths.Disabled) != 0 {
 		tlog.Logfln("Warning %s: orig mountpaths (avail=%d, dd=%d, disabled=%d)", tname,
@@ -985,7 +985,7 @@ func TestMountpathDisableAll(t *testing.T) {
 			tlog.Logfln("Wait for rebalance (when target %s that has previously lost all mountpaths joins back)",
 				tname)
 			args := xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true, Timeout: tools.RebalanceTimeout}
-			api.WaitForXaction(bp, &args)
+			tools.WaitForRebalance(bp, &args)
 
 			tools.WaitForResilvering(t, bp, nil)
 		}
@@ -1000,7 +1000,7 @@ func TestMountpathDisableAll(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	tlog.Logfln("Wait for rebalance (triggered by %s leaving the cluster after having lost all mountpaths)", tname)
 	xargs := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	api.WaitForXaction(bp, &xargs)
+	tools.WaitForRebalance(bp, &xargs)
 
 	// Check if mountpaths were actually disabled
 	time.Sleep(time.Second)
@@ -1035,7 +1035,7 @@ func TestMountpathDisableAll(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	tlog.Logfln("Wait for rebalance (when target %s that has previously lost all mountpaths joins back)", target.StringEx())
 	args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	api.WaitForXaction(bp, &args)
+	tools.WaitForRebalance(bp, &args)
 
 	tools.WaitForResilvering(t, bp, target)
 
@@ -1435,7 +1435,7 @@ func TestGetAfterReregisterWithMissedBucketUpdate(t *testing.T) {
 
 	// Unregister target[0]
 	args := &apc.ActValRmNode{DaemonID: targets[0].ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(tools.BaseAPIParams(m.proxyURL), args)
+	_, err := tools.StartMaintenance(tools.BaseAPIParams(m.proxyURL), args)
 	tassert.CheckFatal(t, err)
 	tools.WaitForClusterState(
 		m.proxyURL,
@@ -1701,7 +1701,7 @@ func TestICRebalance(t *testing.T) {
 	bp := tools.BaseAPIParams(m.proxyURL)
 
 	tlog.Logfln("Manually initiated rebalance")
-	rebID, err = api.StartXaction(bp, &xact.ArgsMsg{Kind: apc.ActRebalance}, "")
+	rebID, err = tools.StartRebalance(bp, &xact.ArgsMsg{Kind: apc.ActRebalance}, "")
 	tassert.CheckFatal(t, err)
 
 	xargs := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceStartTimeout}
@@ -1727,9 +1727,9 @@ func TestICRebalance(t *testing.T) {
 	}
 	checkSmaps(t, m.proxyURL)
 
-	tlog.Logfln("Wait for rebalance: %s", rebID)
+	tlog.Logfln("Wait for rebalance[%s]", rebID)
 	args := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	api.WaitForXaction(bp, &args)
+	tools.WaitForRebalance(bp, &args)
 
 	m.waitAndCheckCluState()
 }
@@ -1766,12 +1766,12 @@ func TestICDecommission(t *testing.T) {
 	tassert.CheckFatal(t, err)
 
 	args := &apc.ActValRmNode{DaemonID: tsi.ID(), SkipRebalance: true}
-	_, err = api.StartMaintenance(bp, args)
+	_, err = tools.StartMaintenance(bp, args)
 	tassert.CheckFatal(t, err)
 
 	defer func() {
 		args := &apc.ActValRmNode{DaemonID: tsi.ID()}
-		rebID, err := api.StopMaintenance(bp, args)
+		rebID, err := tools.StopMaintenance(bp, args)
 		tassert.CheckFatal(t, err)
 		tools.WaitForRebalanceByID(t, bp, rebID)
 		tassert.CheckFatal(t, err)

@@ -23,7 +23,7 @@ func unregisteredNodeHealth(t *testing.T, proxyURL string, si *meta.Snode) {
 	smapOrig := tools.GetClusterMap(t, proxyURL)
 	args := &apc.ActValRmNode{DaemonID: si.ID(), SkipRebalance: true}
 	baseParams := tools.BaseAPIParams(proxyURL)
-	_, err = api.StartMaintenance(baseParams, args)
+	_, err = tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	targetCount := smapOrig.CountActiveTs()
 	proxyCount := smapOrig.CountActivePs()
@@ -36,7 +36,7 @@ func unregisteredNodeHealth(t *testing.T, proxyURL string, si *meta.Snode) {
 	tassert.CheckFatal(t, err)
 	defer func() {
 		val := &apc.ActValRmNode{DaemonID: si.ID()}
-		rebID, err := api.StopMaintenance(baseParams, val)
+		rebID, err := tools.StopMaintenance(baseParams, val)
 		tassert.CheckFatal(t, err)
 		_, err = tools.WaitForClusterState(proxyURL, "join node", smapOrig.Version, smapOrig.CountActivePs(),
 			smapOrig.CountActiveTs())

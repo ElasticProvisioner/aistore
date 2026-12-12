@@ -56,7 +56,7 @@ func (p *proxy) httpdladm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	msg := &dload.AdminBody{}
-	if err := cmn.ReadJSON(w, r, &msg); err != nil {
+	if err := p.readCtrlJSON(w, r, &msg, cmn.MaxCtrlBodySize); err != nil {
 		return
 	}
 	if err := msg.Validate(r.Method == http.MethodDelete); err != nil {
@@ -97,9 +97,8 @@ func (p *proxy) httpdlpost(w http.ResponseWriter, r *http.Request) {
 
 	jobID := xact.PrefixDnlID + cos.GenUUID() // prefix to visually differentiate vs. xaction IDs
 
-	body, err := cos.ReadAllN(r.Body, r.ContentLength)
+	body, err := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize)
 	if err != nil {
-		p.writeErrStatusf(w, r, http.StatusInternalServerError, "failed to receive download request: %v", err)
 		return
 	}
 	dlb, dlBase, ok := p.validateDownload(w, r, body)

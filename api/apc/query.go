@@ -250,7 +250,8 @@ const (
 	QparamSystem = "sys"
 )
 
-// QparamWhat enum.
+// public QparamWhat selectors; supported values depend on the endpoint
+// public node-level relays: see revPubWhat in ais/prxrev.go
 const (
 	// cluster metadata
 	WhatSmap = "smap"
@@ -276,26 +277,31 @@ const (
 	WhatMountpaths  = "mountpaths"
 	WhatRemoteAIS   = "remote"
 	WhatRemaisNodes = "remote_nodes" // WhatRemoteAIS as currently seen by each node
-	WhatSmapVote    = "smapvote"
 	WhatSysInfo     = "sysinfo"
 	WhatTargetIPs   = "target_ips" // comma-separated list of all target IPs (compare w/ GetWhatSnode)
 
 	// log
 	WhatLog = "log"
 
+	// node
+	WhatSnode = "snode"
+
 	// xactions
 	WhatOneXactStatus   = "status"      // IC status by uuid (returns a single matching xaction or none)
 	WhatAllXactStatus   = "status_all"  // ditto - all matching xactions
-	WhatXactStats       = "getxstats"   // stats: xaction by uuid
 	WhatQueryXactStats  = "qryxstats"   // stats: all matching xactions
 	WhatAllRunningXacts = "running_all" // e.g. e.g.: put-copies[D-ViE6HEL_j] list[H96Y7bhR2s] ...
 
-	// internal
-	WhatSnode    = "snode"
-	WhatICBundle = "ic_bundle"
-
 	// tls
 	WhatCertificate = "tls_certificate"
+)
+
+// intra-cluster QparamWhat (internal use)
+// excluded from public /v1/reverse/daemon
+const (
+	WhatXactStats = "getxstats" // stats: xaction by uuid
+	WhatICBundle  = "ic_bundle" // IC peer sync: Smap and xaction ownership table
+	WhatSmapVote  = "smapvote"  // primary startup, force-join
 )
 
 // QparamLogSev enum.

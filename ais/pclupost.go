@@ -251,9 +251,8 @@ func (c *clupost) decode(isPub bool) (stop bool) {
 	p, w, r := c.p, c.w, c.r
 	switch c.apiOp {
 	case apc.Keepalive:
-		body, err := cmn.ReadBytes(r)
+		body, err := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize) // (cluster metadata)
 		if err != nil {
-			p.writeErr(w, r, err)
 			return true
 		}
 		c.body = body
@@ -267,7 +266,7 @@ func (c *clupost) decode(isPub bool) (stop bool) {
 		if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
 			return true
 		}
-		if cmn.ReadJSON(w, r, &c.regReq.SI) != nil {
+		if p.readCtrlJSON(w, r, &c.regReq.SI, cmn.MaxCtrlBodySize) != nil {
 			return true
 		}
 		c.nsi = c.regReq.SI
@@ -281,9 +280,8 @@ func (c *clupost) decode(isPub bool) (stop bool) {
 		// NOTE: node ID and 3-networks configuration is obtained from the node itself
 		*c.nsi = *si
 	case apc.SelfJoin: // (auto-join at node startup)
-		body, err := cmn.ReadBytes(r)
+		body, err := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize) // (cluster metadata)
 		if err != nil {
-			p.writeErr(w, r, err)
 			return true
 		}
 		c.body = body
@@ -315,7 +313,7 @@ func (c *clupost) verifyJoinSecret() error {
 	if len(c.p.joinSecret) == 0 {
 		return nil
 	}
-	maxSkew := c.config.Auth.NodeJoinNonceWindow()
+	maxSkew := c.config.Auth.NonceWindow()
 	if err := verifyNodeJoin(nodeJoinRequestHMACDomain, c.p.joinSecret, c.body, c.r.Header, maxSkew); err != nil {
 		return cmn.NewErrHTTP(c.r, err, http.StatusUnauthorized)
 	}
@@ -852,7 +850,7 @@ func (c *clupost) joinKalive() (msync, added bool, err error) {
 			return false, false, nil
 		}
 	}
-	if err := c.smap.validateUUID(p.si, c.regReq.Smap, c.nsi.StringEx(), 80 /* ciError */); err != nil {
+	if err := c.smap.validateUUID(p.si, c.regReq.Smap, c.nsi.StringEx(), cieSmapUUIDJoin); err != nil {
 		return false, false, err
 	}
 	if c.apiOp == apc.Keepalive {

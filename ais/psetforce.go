@@ -844,7 +844,7 @@ func (p *proxy) daeSetPrimary(w http.ResponseWriter, r *http.Request) {
 	}
 	if prepare {
 		var cluMeta cluMeta
-		if err := cmn.ReadJSON(w, r, &cluMeta); err != nil {
+		if err := p.readCtrlJSON(w, r, &cluMeta, cmn.MaxLargeCtrlBodySize); err != nil {
 			return
 		}
 		if err := p.recvCluMeta(&cluMeta, "set-primary", cluMeta.SI.String()); err != nil {

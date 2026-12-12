@@ -304,17 +304,23 @@ func TestRecvPDUObjectEOF(t *testing.T) {
 		body string
 		plen int
 		last bool
+		size int64
+		read int64
 		want error
 	}{
-		{"final", "abc", 3, true, nil},
-		{"empty final", "", 0, true, nil},
-		{"short final", "ab", 3, true, io.ErrUnexpectedEOF},
-		{"short nonfinal", "ab", 3, false, io.ErrUnexpectedEOF},
-		{"missing final", "abc", 3, false, io.ErrUnexpectedEOF},
+		{"final", "abc", 3, true, SizeUnknown, 3, nil},
+		{"empty final", "", 0, true, SizeUnknown, 0, nil},
+		{"short final", "ab", 3, true, SizeUnknown, 2, io.ErrUnexpectedEOF},
+		{"short nonfinal", "ab", 3, false, SizeUnknown, 2, io.ErrUnexpectedEOF},
+		{"missing final", "abc", 3, false, SizeUnknown, 3, io.ErrUnexpectedEOF},
+		{"sized", "abc", 3, true, 3, 3, nil},
+		{"sized overrun", "abcd", 4, true, 3, 0, io.ErrUnexpectedEOF},
+		{"sized nonfinal overrun", "abcd", 4, false, 3, 0, io.ErrUnexpectedEOF},
+		{"sized short final", "ab", 2, true, 3, 0, io.ErrUnexpectedEOF},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			hdr := &ObjHdr{ObjAttrs: cmn.ObjAttrs{Size: SizeUnknown}}
+			hdr := &ObjHdr{ObjAttrs: cmn.ObjAttrs{Size: test.size}}
 			header := make([]byte, 1024)
 			end := insObjHeader(header, hdr, true)
 			frame := make([]byte, sizeProtoHdr+len(test.body))
@@ -330,8 +336,8 @@ func TestRecvPDUObjectEOF(t *testing.T) {
 				handler: &handler{rxObj: func(hdr *ObjHdr, r io.Reader, _ error) error {
 					defer FreeRecv(r)
 					n, err := io.Copy(io.Discard, r)
-					if n != int64(len(test.body)) || !errors.Is(err, test.want) {
-						t.Errorf("read = (%d, %v), want (%d, %v)", n, err, len(test.body), test.want)
+					if n != test.read || !errors.Is(err, test.want) {
+						t.Errorf("read = (%d, %v), want (%d, %v)", n, err, test.read, test.want)
 					}
 					if err == nil && hdr.ObjSize() != n {
 						t.Errorf("final size = %d, want %d", hdr.ObjSize(), n)
@@ -446,6 +452,95 @@ func TestFinCanceledDuringCleanup(t *testing.T) {
 	}
 }
 
+// collector cleanup must wait until FIN stops trying to enqueue
+func TestFinDuringCollectorCleanup(t *testing.T) {
+	for range 64 {
+		s := &Stream{workCh: make(chan *Obj), cmplCh: make(chan cmpl)}
+		s.stopCh.Init()
+		s.finCh = make(chan struct{})
+		s.maxhdr, _ = g.mm.Alloc()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		done := make(chan error, 1)
+		go func() { done <- s.FinContext(ctx) }()
+		// FIN is trying to enqueue into the unbuffered work queue
+		for s.sessST.Load() != active && ctx.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		want := errors.New("request failed")
+		s.term.err.Store(&want)
+		s.Stop()
+		s.closeAndFree()
+		close(s.finCh)
+		if err := <-done; err != want {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+		cancel()
+	}
+}
+
+// a post may arrive after sendLoop has already started its first request
+func TestNextRequestAfterTermination(t *testing.T) {
+	for _, finished := range []bool{false, true} {
+		for range 64 {
+			s := &base{postCh: make(chan struct{}, 1)}
+			s.lastCh.Init()
+			s.stopCh.Init()
+			want := errStopped
+			if finished {
+				s.lastCh.Close()
+				want = errEndOfStream
+			} else {
+				s.stopCh.Close()
+			}
+			s.postCh <- struct{}{}
+			if err := s.isNextReq(); err != want {
+				t.Fatalf("finished=%t: got %v, want %v", finished, err, want)
+			}
+		}
+	}
+}
+
+type countReadCloser struct {
+	*bytes.Reader
+	reads int
+}
+
+func (r *countReadCloser) Read(b []byte) (int, error) {
+	r.reads++
+	return r.Reader.Read(b)
+}
+
+func (*countReadCloser) Close() error { return nil }
+
+// the declared size is authoritative; never issue another read to probe EOF
+func TestSizedSendNoEOFProbe(t *testing.T) {
+	const size = int64(1024 - sizeProtoHdr)
+	for _, framed := range []bool{false, true} {
+		r := &countReadCloser{Reader: bytes.NewReader(make([]byte, size+1))}
+		s := &Stream{
+			cmplCh: make(chan cmpl, 1),
+			sendoff: sendoff{ins: inData, obj: Obj{
+				Hdr: ObjHdr{ObjAttrs: cmn.ObjAttrs{Size: size}}, Reader: r,
+			}},
+		}
+		buf := make([]byte, size)
+		if framed {
+			s.pdu = newSendPDU(make([]byte, 1024))
+			s.sendoff.ins = inPDU
+			buf = make([]byte, 1024)
+		}
+		if _, err := s.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if r.reads != 1 || r.Len() != 1 || s.sendoff.ins != inEOB {
+			t.Fatalf("pdu=%t: reads=%d, unread=%d, state=%d", framed, r.reads, r.Len(), s.sendoff.ins)
+		}
+		if c := <-s.cmplCh; c.err != nil {
+			t.Fatal(c.err)
+		}
+	}
+}
+
 func TestSendPDUObjectEOF(t *testing.T) {
 	sourceErr := errors.New("source failed")
 	tests := []struct {
@@ -463,7 +558,8 @@ func TestSendPDUObjectEOF(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			s := &Stream{
-				pdu: newSendPDU(make([]byte, 1024)),
+				cmplCh: make(chan cmpl, 1),
+				pdu:    newSendPDU(make([]byte, 1024)),
 				sendoff: sendoff{ins: inPDU, obj: Obj{
 					Hdr:    ObjHdr{ObjAttrs: cmn.ObjAttrs{Size: test.size}},
 					Reader: io.NopCloser(test.body),
@@ -475,8 +571,20 @@ func TestSendPDUObjectEOF(t *testing.T) {
 				if n != 1 || err != nil || !s.pdu.last {
 					t.Fatalf("Read() = (%d, %v), last = %t, want one byte of the final pdu", n, err, s.pdu.last)
 				}
-			} else if n != 0 || !errors.Is(err, test.want) {
+				return
+			}
+			if n != 0 || !errors.Is(err, test.want) {
 				t.Fatalf("Read() = (%d, %v), want (0, %v)", n, err, test.want)
+			}
+			// sendLoop owns completion after the request fails
+			s.errCmpl(err)
+			select {
+			case c := <-s.cmplCh:
+				if !errors.Is(c.err, test.want) {
+					t.Fatalf("completion error %v, want %v", c.err, test.want)
+				}
+			default:
+				t.Fatal("expected completion")
 			}
 		})
 	}

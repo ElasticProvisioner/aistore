@@ -629,7 +629,7 @@ func (*XactMoss) StatusFlags() xact.StatusFlags { return 0 }
 // a note on error handling:
 // - buffered mode: full error propagation, real HTTP status, client sees the error
 // - streaming: truncated TAR on the wire, user sees the error via CLI 'ais show job' ex post facto
-func (r *XactMoss) Assemble(req *apc.MossReq, w http.ResponseWriter, wid string) error {
+func (r *XactMoss) Assemble(w http.ResponseWriter, wid string) error {
 	a, loaded := r.pending.Load(wid)
 	if !loaded {
 		if err := r.AbortErr(); err != nil {
@@ -664,7 +664,7 @@ func (r *XactMoss) Assemble(req *apc.MossReq, w http.ResponseWriter, wid string)
 	}
 
 	debug.Assert(wid == wi.wid)
-	err := r.asm(req, w, wi)
+	err := r.asm(w, wi)
 	if err != nil {
 		if r.shouldBcastAbortWI(wi) {
 			r.BcastCtrl(wi.smap, wi.wid, xact.OpcodeAbortWI, err)
@@ -673,13 +673,13 @@ func (r *XactMoss) Assemble(req *apc.MossReq, w http.ResponseWriter, wid string)
 		tstats.Inc(stats.ErrGetBatchCount)
 		nerr := tstats.Get(stats.ErrGetBatchCount)
 		if cmn.Rom.SuperV(4, cos.ModXs) || nerr < 5 || (nerr < 100 && nerr%10 == 0) || (nerr&sparseLogWIMask) == 0 {
-			nlog.Warningln(r.Cname(), "err:", err, "[", wi.ctlMsg(), "] streaming:", req.StreamingGet)
+			nlog.Warningln(r.Cname(), "err:", err, "[", wi.ctlMsg(), "] streaming:", wi.req.StreamingGet)
 		}
 	} else if cmn.Rom.V(5, cos.ModXs) {
 		tstats := core.T.StatsUpdater()
 		nreq := tstats.Get(stats.GetBatchCount)
 		if cmn.Rom.SuperV(5, cos.ModXs) || (nreq&sparseLogWIMask) == 0 {
-			nlog.Infoln(r.Cname(), "[", wi.ctlMsg(), "] streaming:", req.StreamingGet)
+			nlog.Infoln(r.Cname(), "[", wi.ctlMsg(), "] streaming:", wi.req.StreamingGet)
 		}
 	}
 
@@ -718,8 +718,12 @@ func (r *XactMoss) shouldBcastAbortWI(wi *basewi) bool {
 	}
 }
 
-func (r *XactMoss) asm(req *apc.MossReq, w http.ResponseWriter, basewi *basewi) error {
-	opts := archive.Opts{TarFormat: tar.FormatUnknown} // default tar format
+// (req: installed by the proxy's phase-1 request - see PrepRx)
+func (r *XactMoss) asm(w http.ResponseWriter, basewi *basewi) error {
+	var (
+		req  = basewi.req
+		opts = archive.Opts{TarFormat: tar.FormatUnknown} // default tar format
+	)
 
 	// streaming
 	if req.StreamingGet {

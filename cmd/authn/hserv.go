@@ -92,9 +92,17 @@ func (h *hserv) Run() error {
 }
 
 func (h *hserv) registerHandler(path string, handler func(http.ResponseWriter, *http.Request)) {
-	h.mux.HandleFunc(path, handler)
+	// limit request bodies (all AuthN requests are client requests)
+	limited := func(w http.ResponseWriter, r *http.Request) {
+		if err := cmn.LimitCtrlBody(w, r, cmn.MaxCtrlBodySize); err != nil {
+			cmn.WriteErr(w, r, err)
+			return
+		}
+		handler(w, r)
+	}
+	h.mux.HandleFunc(path, limited)
 	if !cos.IsLastB(path, '/') {
-		h.mux.HandleFunc(path+"/", handler)
+		h.mux.HandleFunc(path+"/", limited)
 	}
 }
 
@@ -235,9 +243,7 @@ func (h *hserv) httpUserPut(w http.ResponseWriter, r *http.Request) {
 		userID    = apiItems[0]
 		updateReq = &authn.User{}
 	)
-	err = jsoniter.NewDecoder(r.Body).Decode(updateReq)
-	if err != nil {
-		cmn.WriteErrMsg(w, r, "Invalid request")
+	if err = cmn.ReadJSON(w, r, updateReq); err != nil {
 		return
 	}
 	if err = h.validateUpdatePerms(w, r, userID, updateReq); err != nil {
@@ -574,9 +580,7 @@ func (h *hserv) httpRolePut(w http.ResponseWriter, r *http.Request) {
 
 	role := apiItems[0]
 	updateReq := &authn.Role{}
-	err = jsoniter.NewDecoder(r.Body).Decode(updateReq)
-	if err != nil {
-		cmn.WriteErrMsg(w, r, "Invalid request")
+	if err = cmn.ReadJSON(w, r, updateReq); err != nil {
 		return
 	}
 	if h.mgr.cm.IsVerbose() {
@@ -599,8 +603,7 @@ func (h *hserv) httpConfigPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updateCfg := &authn.ConfigToUpdate{}
-	if err := jsoniter.NewDecoder(r.Body).Decode(updateCfg); err != nil {
-		cmn.WriteErrMsg(w, r, "Invalid request")
+	if err := cmn.ReadJSON(w, r, updateCfg); err != nil {
 		return
 	}
 

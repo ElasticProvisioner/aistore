@@ -21,6 +21,7 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs"
+	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/readers"
 	"github.com/NVIDIA/aistore/tools/tassert"
@@ -560,7 +561,6 @@ func TestRechunkWhenRebRes(t *testing.T) {
 
 	// Trigger rebalance right before attempting rechunk
 	rebID := m.stopMaintenance(target)
-	tlog.Logfln("Rebalance started with ID: %s", rebID)
 
 	xargs := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceStartTimeout}
 	_, err = api.WaitForSnaps(baseParams, &xargs, xargs.Started())
@@ -590,7 +590,7 @@ func TestRechunkWhenRebRes(t *testing.T) {
 	defer func() {
 		// Wait for rebalance to complete
 		args := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-		api.WaitForXaction(baseParams, &args)
+		tools.WaitForRebalance(baseParams, &args)
 	}()
 
 	// Try to start rechunk while rebalance is running - should fail immediately
@@ -1165,6 +1165,79 @@ func validateSyncRemoteS3(t *testing.T, baseParams api.BaseParams, bck *meta.Bck
 		"ETag %q does not indicate multipart upload (expected format: <hash>-<partcount>)", etag)
 
 	tlog.Logfln("S3/OCI: SyncRemote validated - ETag %q indicates multipart upload", etag)
+}
+
+func TestRechunkSkipBackend(t *testing.T) {
+	runProviderTests(t, testRechunkSkipBackend)
+}
+
+// without SyncRemote, rechunk in either direction must not write to the remote backend
+func testRechunkSkipBackend(t *testing.T, bck *meta.Bck) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Bck: bck.Clone(), RemoteBck: true})
+	var (
+		baseParams = tools.BaseAPIParams(tools.RandomProxyURL(t))
+		objName    = "rechunk-skip-backend/" + trand.String(10)
+		objSize    = int64(100 * cos.KiB)
+		sizeLimit  = int64(50 * cos.KiB)
+	)
+	props, err := api.HeadBucket(baseParams, bck.Clone(), false)
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() { restoreRechunkChunks(t, baseParams, bck.Clone(), &props.Chunks) })
+
+	// PUT monolithically, then chunk locally to avoid S3's minimum multipart part size.
+	err = setRechunkPropsAndWait(baseParams, bck.Clone(), 0, cmn.ChunkSizeMin)
+	tassert.CheckFatal(t, err)
+	reader, err := readers.New(&readers.Arg{Type: readers.Rand, Size: objSize, CksumType: cos.ChecksumNone})
+	tassert.CheckFatal(t, err)
+	tools.PutObject(t, bck.Clone(), objName, reader, uint64(objSize))
+	t.Cleanup(func() { tassert.CheckError(t, api.DeleteObject(baseParams, bck.Clone(), objName)) })
+
+	// Identical-content uploads can leave remote attributes unchanged; count backend PUTs.
+	smap := tools.GetClusterMap(t, baseParams.URL)
+	smap.InitDigests()
+	owner, err := smap.HrwObjName2T(bck, objName)
+	tassert.CheckFatal(t, err)
+	for _, tc := range []struct {
+		name         string
+		initialLimit int64
+		limit        int64
+	}{
+		{name: "chunked_to_monolithic", initialLimit: sizeLimit},
+		{name: "monolithic_to_chunked", limit: sizeLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := setRechunkPropsAndWait(baseParams, bck.Clone(), tc.initialLimit, cmn.ChunkSizeMin)
+			tassert.CheckFatal(t, err)
+			lsmsg := &apc.LsoMsg{Props: apc.GetPropsChunked, Prefix: objName, Flags: apc.LsCached}
+			lst, err := api.ListObjects(baseParams, bck.Clone(), lsmsg, api.ListArgs{})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, len(lst.Entries) == 1, "expected 1 object, got %d", len(lst.Entries))
+			tassert.Fatalf(t, (lst.Entries[0].Flags&apc.EntryIsChunked != 0) == (tc.initialLimit > 0),
+				"expected starting chunked=%t", tc.initialLimit > 0)
+			before, err := api.GetDaemonStats(baseParams, owner)
+			tassert.CheckFatal(t, err)
+			err = setRechunkPropsAndWait(baseParams, bck.Clone(), tc.limit, cmn.ChunkSizeMin)
+			tassert.CheckFatal(t, err)
+			after, err := api.GetDaemonStats(baseParams, owner)
+			tassert.CheckFatal(t, err)
+			var initialPuts int64
+			for metric, value := range before.Tracker {
+				if !strings.HasSuffix(metric, "."+stats.PutCount) || stats.IsErrMetric(metric) {
+					continue
+				}
+				initialPuts += value.Value
+				puts := tools.GetNamedStatsVal(after, metric) - value.Value
+				tassert.Errorf(t, puts == 0, "expected no backend PUTs, got %d (%s)", puts, metric)
+			}
+			tassert.Fatalf(t, initialPuts > 0, "initial backend PUT not recorded")
+
+			lst, err = api.ListObjects(baseParams, bck.Clone(), lsmsg, api.ListArgs{})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, len(lst.Entries) == 1, "expected 1 object, got %d", len(lst.Entries))
+			chunked := lst.Entries[0].Flags&apc.EntryIsChunked != 0
+			tassert.Errorf(t, chunked == (tc.limit > 0), "limit %d: expected chunked=%t, got %t", tc.limit, tc.limit > 0, chunked)
+		})
+	}
 }
 
 func TestRechunkErrorCapture(t *testing.T) {

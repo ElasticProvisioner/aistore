@@ -175,9 +175,7 @@ func (r *rmdOwner) do(ctx *rmdModifier) (clone *rebMD, err error) {
 	if r.cluID == "" {
 		r.cluID = ctx.cluID
 	}
-	if ctx.smapCtx == nil {
-		return
-	}
+	debug.Assert(ctx.smapCtx != nil)
 	if r.cluID == "" {
 		r.cluID = ctx.smapCtx.smap.UUID
 	} else if r.cluID != ctx.smapCtx.smap.UUID {
@@ -192,12 +190,13 @@ func (r *rmdOwner) do(ctx *rmdModifier) (clone *rebMD, err error) {
 	debug.AssertFunc(func() bool { return cos.IsValidUUID(clone.CluID) }, clone.CluID)
 	ctx.pre(ctx, clone) // `pre` callback
 
-	if err = r.persist(clone); err == nil {
-		r.put(clone)
+	if err = r.persist(clone); err != nil {
+		return nil, err // leave ctx (cur, rebID) unset
 	}
+	r.put(clone)
 	ctx.cur = clone
 	ctx.rebID = xact.RebID2S(clone.Version) // new rebID
-	return
+	return clone, nil
 }
 
 /////////////////

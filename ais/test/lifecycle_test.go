@@ -41,7 +41,7 @@ func TestMaintenanceRepeatNoPostReb(t *testing.T) {
 
 	tlog.Logfln("Trying to put this same %s in maintenance (expecting a no-op)", target.StringEx())
 	args := &apc.ActValRmNode{DaemonID: target.ID(), SkipRebalance: true}
-	rebID, err := api.StartMaintenance(tools.BaseAPIParams(m.proxyURL), args)
+	rebID, err := tools.StartMaintenance(tools.BaseAPIParams(m.proxyURL), args)
 	tassert.CheckFatal(t, err)
 	tassert.Errorf(t, rebID == "", "expected a no-op, got rebalance[%s]", rebID)
 
@@ -177,7 +177,7 @@ func TestMaintenanceCompletedByRebalance(t *testing.T) {
 	// 3. bucket/prefix-scoped: not a full rebalance - ditto
 	for _, prefix := range []string{m.objNames[0], ""} {
 		tlog.Logfln("Scoped rebalance (%s/%s) must not complete maintenance of %v", bck, prefix, sids)
-		rebID, err = api.StartXaction(bp, &xact.ArgsMsg{Kind: apc.ActRebalance, Bck: bck}, prefix)
+		rebID, err = tools.StartRebalance(bp, &xact.ArgsMsg{Kind: apc.ActRebalance, Bck: bck}, prefix)
 		tassert.CheckFatal(t, err)
 		tools.WaitForRebalanceByID(t, bp, rebID)
 		lcEnsureNoPostReb(t, bp, sids...)
@@ -257,7 +257,7 @@ func TestLifecycleBatchShutdown(t *testing.T) {
 
 	args := &apc.ActValRmNode{}
 	args.SetIDs(sids...)
-	rebID, err := api.ShutdownNode(bp, args)
+	rebID, err := tools.LogRebalanceID(api.ShutdownNode(bp, args))
 	tassert.CheckFatal(t, err)
 	issued = true
 	tassert.Fatalf(t, rebID != "", "expecting batch shutdown %v to trigger rebalance", sids)
@@ -326,7 +326,7 @@ func TestLifecycleBatchDecommission(t *testing.T) {
 
 	args := &apc.ActValRmNode{KeepInitialConfig: true}
 	args.SetIDs(sids...)
-	rebID, err := api.DecommissionNode(bp, args)
+	rebID, err := tools.DecommissionNode(bp, args)
 	tassert.CheckFatal(t, err)
 	issued = true
 	tassert.Fatalf(t, rebID != "", "expecting batch decommission %v to trigger rebalance", sids)
@@ -445,7 +445,7 @@ func TestMembershipBusy(t *testing.T) {
 					Kind:  apc.ActRebalance,
 					Flags: xact.FlagRemoveMisplaced,
 				}
-				return api.StartXaction(bp, args, "")
+				return tools.StartRebalance(bp, args, "")
 			},
 		},
 	}
@@ -563,7 +563,7 @@ func lcRunCleanup(t *testing.T, bp api.BaseParams) int64 {
 	t.Helper()
 
 	args := &xact.ArgsMsg{Kind: apc.ActRebalance, Flags: xact.FlagRemoveMisplaced}
-	xid, err := api.StartXaction(bp, args, "" /*extra*/)
+	xid, err := tools.StartRebalance(bp, args, "" /*extra*/)
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, xid != "", "cleanup did not start")
 
@@ -619,35 +619,35 @@ func lcIDs(nodes []*meta.Snode) []string {
 func lcStartMaint(bp api.BaseParams, sids ...string) (string, error) {
 	args := &apc.ActValRmNode{}
 	args.SetIDs(sids...)
-	return api.StartMaintenance(bp, args)
+	return tools.StartMaintenance(bp, args)
 }
 
 func lcStartMaintNoReb(bp api.BaseParams, sids ...string) (string, error) {
 	args := &apc.ActValRmNode{SkipRebalance: true}
 	args.SetIDs(sids...)
-	return api.StartMaintenance(bp, args)
+	return tools.StartMaintenance(bp, args)
 }
 
 func lcStopMaint(bp api.BaseParams, sids ...string) (string, error) {
 	args := &apc.ActValRmNode{}
 	args.SetIDs(sids...)
-	return api.StopMaintenance(bp, args)
+	return tools.StopMaintenance(bp, args)
 }
 
 func lcStopMaintNoReb(bp api.BaseParams, sids ...string) (string, error) {
 	args := &apc.ActValRmNode{SkipRebalance: true}
 	args.SetIDs(sids...)
-	return api.StopMaintenance(bp, args)
+	return tools.StopMaintenance(bp, args)
 }
 
 func lcDecommission(bp api.BaseParams, sids ...string) (string, error) {
 	args := &apc.ActValRmNode{}
 	args.SetIDs(sids...)
-	return api.DecommissionNode(bp, args)
+	return tools.DecommissionNode(bp, args)
 }
 
 func lcStartRebalance(bp api.BaseParams) (string, error) {
-	return api.StartXaction(bp, &xact.ArgsMsg{Kind: apc.ActRebalance}, "")
+	return tools.StartRebalance(bp, &xact.ArgsMsg{Kind: apc.ActRebalance}, "")
 }
 
 func lcAssertMaint(t *testing.T, smap *meta.Smap, sid string, postReb bool) {

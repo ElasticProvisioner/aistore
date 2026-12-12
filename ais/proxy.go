@@ -266,7 +266,7 @@ func (p *proxy) pready(smap *smapX, withRR bool /* also check readiness to rebal
 func (p *proxy) Run() error {
 	config := cmn.GCO.Get()
 	p.htrun.initPhase2(config)
-	p.owner.bmd = newBMDOwnerPrx(config)
+	p.owner.bmd = newBMDOwnerPrx(config, &p.pagecache)
 	p.owner.etl = newEtlMDOwnerPrx(config)
 
 	p.owner.bmd.init() // initialize owner and load BMD
@@ -713,7 +713,7 @@ func (p *proxy) httpbckget(w http.ResponseWriter, r *http.Request, dpq *dpq) {
 			msg = &apc.ActMsg{Action: apc.ActList, Value: &apc.LsoMsg{}}
 		}
 	} else {
-		msg, err = p.readActionMsg(w, r)
+		msg, err = p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize)
 		if err != nil {
 			return
 		}
@@ -760,6 +760,10 @@ func (p *proxy) bgetSumm(w http.ResponseWriter, r *http.Request, qbck *cmn.Query
 		return
 	}
 	summMsg.Prefix = cos.TrimPrefix(summMsg.Prefix)
+	if err := cos.ValidatePrefix("bad bucket-summary request", summMsg.Prefix); err != nil {
+		p.writeErr(w, r, err)
+		return
+	}
 
 	if qbck.IsBucket() {
 		bck := (*meta.Bck)(qbck)
@@ -781,9 +785,22 @@ func (p *proxy) bgetSumm(w http.ResponseWriter, r *http.Request, qbck *cmn.Query
 			return
 		}
 		qbck = (*cmn.QueryBcks)(b)
+	} else {
+		ace := apc.AceListBuckets
+		if dpq.system {
+			ace |= apc.AceAdmin
+		}
+		if err := p.checkAccess(w, r, nil, ace); err != nil {
+			return
+		}
+		for _, bck := range p.owner.bmd.get().Select(qbck, dpq.system) {
+			if err := p.checkAccess(w, r, (*meta.Bck)(&bck), apc.AceBckHEAD); err != nil {
+				return
+			}
+		}
 	}
 
-	p.bsummAct(w, r, qbck, msg, &summMsg)
+	p.bsummAct(w, r, qbck, msg, &summMsg, dpq.system)
 }
 
 func (p *proxy) bgetShardSumm(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, msg *apc.ActMsg, dpq *dpq) {
@@ -953,8 +970,10 @@ func (p *proxy) httpobjget(w http.ResponseWriter, r *http.Request) {
 		nlog.Infoln("GET", bck.Cname(objName), "=>", tsi.StringEx())
 	}
 
+	// signed redirects expire (nonce window): 307 - unlike 301, not heuristically cacheable
+	status := cos.Ternary(cmn.Rom.SignVerifyEnabled(), http.StatusTemporaryRedirect, http.StatusMovedPermanently)
 	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, netPub)
-	http.Redirect(w, r, redurl, http.StatusMovedPermanently)
+	http.Redirect(w, r, redurl, status)
 
 	// 5. stats
 	p.statsT.IncBck(stats.GetCount, bck.Bucket())
@@ -1131,9 +1150,17 @@ func (p *proxy) httpobjdelete(w http.ResponseWriter, r *http.Request) {
 	if cmn.Rom.V(5, cos.ModAIS) {
 		nlog.Infoln("DELETE", bck.Cname(objName), "=>", tsi.StringEx())
 	}
-	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraControl, "")
-	http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
-
+	if r.ContentLength == 0 {
+		// no action message (e.g., api.DeleteObject) - nothing to validate
+		redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraControl, "")
+		http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
+	} else {
+		body, err := p.readCtrlBody(w, r, cmn.MaxCtrlBodySize)
+		if err != nil {
+			return
+		}
+		p.relayObj(w, r, smap, tsi, body, nil, apc.LongTimeout)
+	}
 	p.statsT.IncBck(stats.DeleteCount, bck.Bucket())
 }
 
@@ -1151,7 +1178,7 @@ func (p *proxy) httpbckdelete(w http.ResponseWriter, r *http.Request, apireq *ap
 	if err := p.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	am, err := p.readActionMsgRaw(w, r) // (using user message as is w/ no "BMD fixup" on the target side)
+	am, err := p.readCtrlMsgRaw(w, r, cmn.MaxLargeCtrlBodySize) // (using user message as is w/ no "BMD fixup" on the target side)
 	if err != nil {
 		return
 	}
@@ -1583,7 +1610,7 @@ func (p *proxy) httpbckput(w http.ResponseWriter, r *http.Request) {
 		p.writeErr(w, r, err)
 		return
 	}
-	if msg, err = p.readActionMsg(w, r); err != nil {
+	if msg, err = p.readCtrlMsg(w, r, cmn.MaxLargeCtrlBodySize); err != nil { // (archive: explicit list)
 		return
 	}
 	bckArgs := allocBctx()
@@ -1683,7 +1710,7 @@ func (p *proxy) httpbckpost(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if msg, err = p.readActionMsg(w, r); err != nil {
+	if msg, err = p.readCtrlMsg(w, r, cmn.MaxLargeCtrlBodySize); err != nil {
 		return
 	}
 	bucket := apiItems[0]
@@ -1981,10 +2008,19 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			p.writeErr(w, r, errRemoteOnlyNBI(bck))
 			return
 		}
+		cimsg := &apc.CreateNBIMsg{}
+		if err := cos.MorphMarshal(msg.Value, cimsg); err != nil {
+			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p, msg.Action, msg.Value, err)
+			return
+		}
+		// create --force: the primary broadcasts page cache invalidation
+		if cimsg.Force && p.forwardCP(w, r, msg, bucket) {
+			return
+		}
 		if err := p.initTrySysBck(w, r, msg, meta.SysBckNBI()); err != nil {
 			return
 		}
-		if xid, err = p.createNBI(msg, bck); err != nil {
+		if xid, err = p.createNBI(msg, cimsg, bck); err != nil {
 			p.writeErr(w, r, err)
 			return
 		}
@@ -2224,7 +2260,7 @@ func crerrStatus(err error) (ecode int) {
 // +gen:payload apc.ActBlobDl={"action": "blob-download", "value": {"chunk-size": 10485760, "num-workers": 4}}
 // Perform actions on objects (rename, promote, blob download, check lock)
 func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
-	msg, err := p.readActionMsg(w, r)
+	msg, err := p.readCtrlMsg(w, r, cmn.MaxLargeCtrlBodySize)
 	if err != nil {
 		return
 	}
@@ -2279,7 +2315,7 @@ func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiR
 			p.writeErr(w, r, err)
 			return
 		}
-		p.redirectAction(w, r, bck, apireq.items[1], msg)
+		p.relayAction(w, r, bck, apireq.items[1], msg)
 		p.statsT.IncBck(stats.RenameCount, bck.Bucket())
 	case apc.ActPromote:
 		// AcePromote already checked above - bctx.init defaults perms from xact.Table
@@ -2324,17 +2360,17 @@ func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiR
 			return
 		}
 		objName := msg.Name
-		p.redirectAction(w, r, bck, objName, msg)
+		p.relayAction(w, r, bck, objName, msg)
 	case apc.ActMptUpload, apc.ActMptAbort, apc.ActMptComplete:
 		if err := p.checkAccess(w, r, bck, apc.AccessRW); err != nil {
 			return
 		}
-		p.redirectAction(w, r, bck, apireq.items[1], msg)
+		p.relayAction(w, r, bck, apireq.items[1], msg)
 	case apc.ActCheckLock:
 		if err := p.checkAccess(w, r, bck, apc.AccessRO); err != nil {
 			return
 		}
-		p.redirectAction(w, r, bck, apireq.items[1], msg)
+		p.relayAction(w, r, bck, apireq.items[1], msg)
 	default:
 		p.writeErrAct(w, r, msg.Action)
 	}
@@ -2505,7 +2541,7 @@ func (p *proxy) httpbckpatch(w http.ResponseWriter, r *http.Request, apireq *api
 	if err := p.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	if msg, err = p.readActionMsg(w, r); err != nil {
+	if msg, err = p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize); err != nil {
 		return
 	}
 	if err := cos.MorphMarshal(msg.Value, &propsToUpdate); err != nil {
@@ -2652,8 +2688,11 @@ func (p *proxy) httpobjpatch(w http.ResponseWriter, r *http.Request) {
 	if cmn.Rom.V(5, cos.ModAIS) {
 		nlog.Infoln(r.Method, bck.Cname(objName), "=>", si.StringEx())
 	}
-	redurl := p.redurl(r, si, smap.Version, cmn.NetIntraControl, "")
-	http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
+	body, err := p.readCtrlBody(w, r, cmn.MaxCtrlBodySize)
+	if err != nil {
+		return
+	}
+	p.relayObj(w, r, smap, si, body, nil, apc.DefaultTimeout)
 }
 
 func (p *proxy) listBuckets(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, msg *apc.ActMsg, dpq *dpq) {
@@ -2955,16 +2994,54 @@ func (p *proxy) _dae(w http.ResponseWriter, r *http.Request, isPub bool) {
 	}
 }
 
-func (p *proxy) handlePendingRenamedLB(renamedBucket string) {
+// remove renamed bucket from BMD (the last step of bucket rename)
+// - requested by target upon finishing x-move-bck (see xs.BckRename and t.BMDVersionFixup)
+// - intra-control only, primary only, target senders only
+func (p *proxy) handlePendingRenamedLB(r *http.Request, renamedBucket string) (int, error) {
+	if net := _reqNet(r); net != reqNetCtrl {
+		return http.StatusForbidden, errReqNet(p, reqNetCtrl, net)
+	}
+	smap := p.owner.smap.get()
+	if ecode, err := p.checkIntra(r, smap, false /*only primary*/); err != nil {
+		return ecode, err
+	}
+	// (not trusting unknown senders; proxies relay, including /v1/reverse)
+	if tsi := smap.GetNode(r.Header.Get(apc.HdrSenderID)); tsi == nil || !tsi.IsTarget() {
+		return http.StatusForbidden, fmt.Errorf("%s: %q requires target sender (have %q)",
+			p, whatRenamedLB, r.Header.Get(apc.HdrSenderName))
+	}
+	// target retries, possibly with updated Smap
+	if !smap.IsPrimary(p.si) {
+		return http.StatusServiceUnavailable, newErrNotPrimary(p.si, smap)
+	}
+	bck, err := renamedLB(renamedBucket)
+	if err != nil {
+		return http.StatusBadRequest, err
+	}
 	ctx := &bmdModifier{
 		pre:   p.bmodPostMv,
 		final: p.bmodSync,
-		msg:   &apc.ActMsg{Value: apc.ActMoveBck},
-		bcks:  []*meta.Bck{meta.NewBck(renamedBucket, apc.AIS, cmn.NsGlobal)},
+		msg:   &apc.ActMsg{Action: apc.ActMoveBck},
+		bcks:  []*meta.Bck{bck},
 		wait:  true,
 	}
-	_, err := p.owner.bmd.modify(ctx)
-	debug.AssertNoErr(err)
+	_, err = p.owner.bmd.modify(ctx)
+	return 0, err
+}
+
+// bucket uname (see bck.MakeUname)
+func renamedLB(s string) (*meta.Bck, error) {
+	if !strings.Contains(s, "/") {
+		return meta.NewBck(s, apc.AIS, cmn.NsGlobal), nil
+	}
+	bck, _, err := meta.ParseUname(s, false /*with objname*/)
+	if err != nil {
+		return nil, err
+	}
+	if !bck.IsAIS() {
+		return nil, fmt.Errorf("%q: expecting ais:// bucket, got %s", whatRenamedLB, bck.Cname(""))
+	}
+	return bck, nil
 }
 
 func (p *proxy) bmodPostMv(ctx *bmdModifier, clone *bucketMD) error {
@@ -2978,7 +3055,7 @@ func (p *proxy) bmodPostMv(ctx *bmdModifier, clone *bucketMD) error {
 		return nil
 	}
 	if props.Renamed == "" {
-		nlog.Errorf("%s: renamed bucket %s: unexpected props %+v", p, bck.Name, *bck.Props)
+		nlog.Errorf("%s: renamed bucket %s: unexpected props %+v", p, bck.Name, props)
 		ctx.terminate = true
 		return nil
 	}
@@ -2998,7 +3075,10 @@ func (p *proxy) httpdaeget(w http.ResponseWriter, r *http.Request) {
 	switch what {
 	case apc.WhatBMD:
 		if renamedBucket := query.Get(whatRenamedLB); renamedBucket != "" {
-			p.handlePendingRenamedLB(renamedBucket)
+			if ecode, err := p.handlePendingRenamedLB(r, renamedBucket); err != nil {
+				p.writeErr(w, r, err, ecode)
+				return
+			}
 		}
 		fallthrough // fallthrough
 	case apc.WhatNodeConfig, apc.WhatSmapVote, apc.WhatSnode, apc.WhatLog, apc.WhatNodeStats, apc.WhatMetricNames:
@@ -3087,7 +3167,7 @@ func (p *proxy) httpdaeput(w http.ResponseWriter, r *http.Request) {
 
 	// action-message
 	query := r.URL.Query()
-	msg, err := p.readActionMsg(w, r)
+	msg, err := p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize)
 	if err != nil {
 		return
 	}
@@ -3134,6 +3214,26 @@ func (p *proxy) httpdaeput(w http.ResponseWriter, r *http.Request) {
 
 	// (II) miscellaneous
 	switch msg.Action {
+	case apc.ActXactStop:
+		if !p.ensureIntraControl(w, r, nil, true /*from primary*/) {
+			return
+		}
+		var xargs xact.ArgsMsg
+		if err := cos.MorphMarshal(msg.Value, &xargs); err != nil {
+			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
+			return
+		}
+		p.pagecache.abort(&xargs)
+	case apc.ActDestroyNBI, apc.ActCreateNBI:
+		if !p.ensureIntraControl(w, r, nil, true /*from primary*/) {
+			return
+		}
+		var bck cmn.Bck
+		if err := cos.MorphMarshal(msg.Value, &bck); err != nil {
+			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
+			return
+		}
+		p.pagecache.invalidate(msg.Action, &bck, msg.Name)
 	case apc.ActSetConfig:
 		p.setDaemonConfigMsg(w, r, msg, query)
 	case apc.ActResetConfig:
@@ -3191,9 +3291,8 @@ func (p *proxy) httpdaepost(w http.ResponseWriter, r *http.Request) {
 		nlog.Warningf("%s: keepalive is already active - proceeding to resume (and reset) anyway", p)
 	}
 	p.keepalive.ctrl(kaResumeMsg)
-	body, err := cmn.ReadBytes(r)
+	body, err := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize) // (cluster metadata)
 	if err != nil {
-		p.writeErr(w, r, err)
 		return
 	}
 	sender := r.Header.Get(apc.HdrSenderName)
@@ -3511,23 +3610,19 @@ func resolveUUIDBMD(bmds bmds) (*bucketMD, error) {
 	for u, lst := range mlist {
 		if l == len(lst) && u != uuid {
 			s := fmt.Sprintf("%s: BMDs have different UUIDs with no simple majority:\n%v",
-				ciError(60), mlist)
+				ciError(cieBmdUUIDSplit), mlist)
 			return nil, &errBmdUUIDSplit{s}
 		}
 	}
 	var err error
 	if len(mlist) > 1 {
 		s := fmt.Sprintf("%s: BMDs have different UUIDs with simple majority: %s:\n%v",
-			ciError(70), uuid, mlist)
+			ciError(cieBmdUUIDMajority), uuid, mlist)
 		err = &errTgtBmdUUIDDiffer{s}
 	}
 	bmd := maxor[uuid]
 	cos.Assert(cos.IsValidUUID(bmd.UUID))
 	return bmd, err
-}
-
-func ciError(num int) string {
-	return fmt.Sprintf(cmn.FmtErrIntegrity, ciePrefix, num, cmn.GitHubHome)
 }
 
 //

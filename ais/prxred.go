@@ -13,10 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
-	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
 )
 
@@ -71,9 +69,9 @@ func (p *proxy) redurl(r *http.Request, si *meta.Snode, smapVer int64, netIntra,
 		size := len(nodeURL) + len(r.URL.Path) + len(r.URL.RawQuery) + svOverheadURL // !special size; not optimizing
 		sb.Reset(size, true)
 		if len(xcopy) > 0 && xcopy[0] != "" {
-			sv = newSignerExt(r, &p.htrun, sb, &p.svs, smapVer, xcopy[0])
+			sv = newSignerExt(r, &p.htrun, sb, smapVer, xcopy[0])
 		} else {
-			sv = newSigner(r, &p.htrun, sb, &p.svs, smapVer)
+			sv = newSigner(r, &p.htrun, sb, smapVer)
 		}
 		sv.sign(p.SID())
 
@@ -117,20 +115,4 @@ func _preparse(nodeURL string, r *http.Request) (scheme, host string, q url.Valu
 		host = strings.TrimPrefix(nodeURL, "http://")
 	}
 	return scheme, host, r.URL.Query()
-}
-
-// http-redirect(with-json-message)
-func (p *proxy) redirectAction(w http.ResponseWriter, r *http.Request, bck *meta.Bck, objName string, msg *apc.ActMsg) {
-	smap := p.owner.smap.get()
-	si, err := smap.HrwObjName2T(bck, objName)
-	if err != nil {
-		p.writeErr(w, r, err)
-		return
-	}
-	if cmn.Rom.V(5, cos.ModAIS) {
-		nlog.Infoln(msg.Action, bck.Cname(objName), "=>", si.StringEx())
-	}
-
-	redurl := p.redurl(r, si, smap.Version, cmn.NetIntraControl, "")
-	http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
 }

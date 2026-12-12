@@ -213,7 +213,7 @@ func ensurePrevRebalanceIsFinished(bp api.BaseParams, err error) bool {
 	tools.PromptWaitOnHerr(herr)
 
 	args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	api.WaitForXaction(bp, &args)
+	tools.WaitForRebalance(bp, &args)
 	time.Sleep(5 * time.Second)
 	return true
 }

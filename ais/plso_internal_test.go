@@ -35,6 +35,7 @@ import (
 	"github.com/NVIDIA/aistore/core/mock"
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/tools/tassert"
+	"github.com/NVIDIA/aistore/xact"
 
 	jsoniter "github.com/json-iterator/go"
 	"github.com/tinylib/msgp/msgp"
@@ -303,7 +304,7 @@ func TestLsoMappedS3Receiver(t *testing.T) {
 	bck := meta.NewBck("bucket", apc.AWS, cmn.NsGlobal)
 	bmd := newBucketMD()
 	bmd.add(bck, &cmn.Bprops{})
-	bo := newBMDOwnerPrx(cmn.GCO.Get())
+	bo := newBMDOwnerPrx(cmn.GCO.Get(), &owner.pagecache)
 	bo.put(bmd)
 	owner.owner.bmd = bo
 
@@ -405,7 +406,7 @@ func TestLsoRflowAbort(t *testing.T) {
 		p.owner.smap.smap.Store(smap)
 		bmd := newBucketMD()
 		bmd.add(bck, bck.Props)
-		bo := newBMDOwnerPrx(cmn.GCO.Get())
+		bo := newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
 		bo.put(bmd)
 		p.owner.bmd = bo
 		return p
@@ -561,8 +562,11 @@ func newTestNbiContext(t *testing.T) (*lsoCtx, *atomic.Int32) {
 	smap.InitDigests()
 	p.owner.smap = &smapOwner{}
 	p.owner.smap.smap.Store(smap)
-	bo := newBMDOwnerPrx(cmn.GCO.Get())
-	bo.put(newBucketMD())
+	bck := meta.NewBck("bucket", apc.AWS, cmn.NsGlobal, &cmn.Bprops{BID: 1})
+	bmd := newBucketMD()
+	bmd.add(bck, bck.Props)
+	bo := newBMDOwnerPrx(cmn.GCO.Get(), &p.pagecache)
+	bo.put(bmd)
 	p.owner.bmd = bo
 	fixture := newTestPageCache()
 	p.pagecache.m, p.pagecache.tunables = fixture.m, fixture.tunables
@@ -570,7 +574,7 @@ func newTestNbiContext(t *testing.T) (*lsoCtx, *atomic.Int32) {
 	c := &lsoCtx{
 		p: p, smap: smap,
 		r:     httptest.NewRequest(http.MethodGet, "/v1/buckets/bucket", http.NoBody),
-		bck:   meta.NewBck("bucket", apc.AWS, cmn.NsGlobal, &cmn.Bprops{BID: 1}),
+		bck:   bck,
 		lsmsg: &apc.LsoMsg{UUID: "Xk3nZq4i1", Flags: apc.LsNBI, Props: "name", PageSize: 2},
 	}
 	c.r.Header.Set(apc.HdrInvName, "inventory-one")
@@ -652,19 +656,19 @@ func TestNbiEOFReplay(t *testing.T) {
 		t.Run("after-"+token, func(t *testing.T) {
 			c, calls := newTestNbiContext(t)
 			c.lsmsg.ContinuationToken, c.lsmsg.PageSize = token, 0
-			first, err := c.lsNBI()
+			first, err := c.lsPage()
 			tassert.CheckFatal(t, err)
 			tassert.Fatalf(t, first.ContinuationToken == "" && first.Flags == 1, "expected EOF")
 			cached := c.p.pagecache.m[c.lsmsg.UUID]
 			tassert.Fatalf(t, cached != nil && cached.prev.valid, "EOF reply was not retained")
 			n := calls.Load()
 			// an equal effective size must replay before membership checks
-			c.lsmsg.PageSize = pgcAutoPage
+			c.lsmsg.PageSize = apc.MaxPageSizeAIS + 1
 			next := newSmap()
 			next.Version, next.Primary = c.smap.Version+1, c.smap.Primary
 			c.p.owner.smap.smap.Store(next)
 			c.smap = next
-			replay, err := c.lsNBI()
+			replay, err := c.lsPage()
 			tassert.CheckFatal(t, err)
 			tassert.Fatalf(t, calls.Load() == n && reflect.DeepEqual(first, replay), "EOF retry changed the retained reply")
 		})
@@ -792,20 +796,27 @@ func TestNbiNoActiveTargets(t *testing.T) {
 	tassert.Fatalf(t, calls.Load() == 0, "unexpected target calls: %d", calls.Load())
 }
 
-// served pages, target calls, and entries fetched but never returned
+// served pages, cache hits, target calls, and entries fetched but never returned
 func TestNbiCounters(t *testing.T) {
 	c, calls := newTestNbiContext(t)
 	cnt := &c.p.pagecache.cnt
 	first, err := c.lsNBI()
 	tassert.CheckFatal(t, err)
 	tcalls := cnt.tcalls.Load()
-	tassert.Fatalf(t, cnt.pages.Load() == 1, "pages=%d", cnt.pages.Load())
+	tassert.Fatalf(t, cnt.pages.Load() == 1 && cnt.hits.Load() == 0, "pages=%d hits=%d", cnt.pages.Load(), cnt.hits.Load())
 	tassert.Fatalf(t, tcalls > 0 && tcalls == int64(calls.Load()), "tcalls=%d calls=%d", tcalls, calls.Load())
 
 	// replay: served, no target calls
 	_, err = c.lsNBI()
 	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, cnt.pages.Load() == 2 && cnt.tcalls.Load() == tcalls, "replay miscounted")
+	tassert.Fatalf(t, cnt.pages.Load() == 2 && cnt.hits.Load() == 1 && cnt.tcalls.Load() == tcalls, "replay miscounted")
+
+	// next page: merged from cached pages without any target calls
+	c.lsmsg.ContinuationToken = first.ContinuationToken
+	_, err = c.lsNBI()
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, cnt.tcalls.Load() == tcalls, "next page called targets: tcalls=%d", cnt.tcalls.Load())
+	tassert.Fatalf(t, cnt.pages.Load() == 3 && cnt.hits.Load() == 2, "pages=%d hits=%d", cnt.pages.Load(), cnt.hits.Load())
 
 	// unexpected token: reset discards whatever remains cached
 	cached := c.p.pagecache.m[c.lsmsg.UUID]
@@ -815,6 +826,118 @@ func TestNbiCounters(t *testing.T) {
 	_, err = c.lsNBI()
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, cnt.discarded.Load() == pending, "discarded=%d, expected %d", cnt.discarded.Load(), pending)
+}
+
+// x-list stop fails the in-flight and queued requests and discards late target replies
+func TestNbiAbort(t *testing.T) {
+	c, calls := newTestNbiContext(t)
+	var (
+		fixture = g.client.control.Transport
+		arrived = make(chan struct{}, 8)
+		resume  = make(chan struct{})
+	)
+	client := &http.Client{Timeout: time.Minute, Transport: lsoRoundTrip(func(r *http.Request) (*http.Response, error) {
+		arrived <- struct{}{}
+		<-resume
+		return fixture.RoundTrip(r)
+	})}
+	g.client.control, g.client.controlLong, g.client.cplane, g.client.maxkalive, g.client.data = client, client, client, client, client
+
+	var (
+		pgc  = &c.p.pagecache
+		uuid = c.lsmsg.UUID
+		errs = make(chan error, 2)
+	)
+	go nbiRequest(c, errs)
+	<-arrived
+	go nbiRequest(c, errs)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		pgc.mu.Lock()
+		reqs := pgc.m[uuid].lsoReqs
+		pgc.mu.Unlock()
+		if reqs == 2 {
+			break
+		}
+		tassert.Fatalf(t, time.Now().Before(deadline), "second request did not queue")
+		time.Sleep(time.Millisecond)
+	}
+
+	n := pgc.abort(&xact.ArgsMsg{ID: uuid, Kind: apc.ActList})
+	tassert.Fatalf(t, n == 1, "terminated %d listings", n)
+	close(resume)
+
+	for range 2 {
+		err := <-errs
+		tassert.Fatalf(t, cmn.IsErrAborted(err), "expected abort, got %v", err)
+	}
+	inflight := int32(len(c.smap.Tmap))
+	tassert.Fatalf(t, calls.Load() == inflight, "target calls: %d, expected %d", calls.Load(), inflight)
+	tassert.Fatalf(t, pgc.reserved == 0, "terminated refill retained reservations")
+	tassert.Fatalf(t, pgc.m[uuid] == nil && pgc.bytes == 0, "last request did not remove the terminated listing")
+	checkPageCacheAccounting(t, pgc)
+}
+
+func nbiRequest(c *lsoCtx, errs chan<- error) {
+	ctx, msg := *c, *c.lsmsg
+	ctx.lsmsg = &msg
+	_, err := ctx.lsNBI()
+	errs <- err
+}
+
+// stop by UUID, by kind, and by kind & bucket
+func TestPageCacheAbortScope(t *testing.T) {
+	var (
+		pgc  = newTestPageCache()
+		bckA = cmn.Bck{Name: "a", Provider: apc.AWS}
+		bckB = cmn.Bck{Name: "b", Provider: apc.AWS}
+	)
+	for _, id := range []string{"a1", "a2", "b1"} {
+		bck := &bckA
+		if id[0] == 'b' {
+			bck = &bckB
+		}
+		cached := pgc.get(id, bck)
+		cached.mu.Lock()
+		cached.tgts = []*pgcT{{pages: []*cmn.LsoRes{{Entries: cmn.LsoEntries{{Name: "x"}}}}}}
+		pgc.put(cached, cached.memSize())
+		cached.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		xargs xact.ArgsMsg
+		n     int
+	}{
+		{xact.ArgsMsg{Kind: apc.ActPrefetchObjects}, 0},
+		{xact.ArgsMsg{ID: "a1", Kind: apc.ActPrefetchObjects}, 0},
+		{xact.ArgsMsg{ID: "a1"}, 1},
+		{xact.ArgsMsg{ID: "a1", Kind: apc.ActList}, 0},
+		{xact.ArgsMsg{Kind: apc.ActList, Bck: bckB}, 1},
+		{xact.ArgsMsg{Kind: apc.ActList}, 1},
+	} {
+		n := pgc.abort(&tc.xargs)
+		tassert.Fatalf(t, n == tc.n, "%s: terminated %d, expected %d", tc.xargs.String(), n, tc.n)
+	}
+	tassert.Fatalf(t, len(pgc.m) == 0 && pgc.idle.Len() == 0, "idle terminated listings were not removed")
+	tassert.Fatalf(t, pgc.cnt.discarded.Load() == 3, "discarded=%d", pgc.cnt.discarded.Load())
+	tassert.Fatalf(t, pgc.cnt.evicted.Load() == 0 && pgc.cnt.expired.Load() == 0, "terminated listings counted as evicted or expired")
+
+	cached := pgc.get("a3", &bckA)
+	cached.mu.Lock()
+	cached.tgts = []*pgcT{{esize: 1024}}
+	n := pgc.abort(&xact.ArgsMsg{Kind: apc.ActList, Bck: bckA})
+	count, _, reserved, err := pgc.reserve(cached, cached.tgts, false /*optional*/)
+	tassert.Fatalf(t, n == 1 && cmn.IsErrAborted(err) && count == 0 && reserved == 0 && pgc.reserved == 0,
+		"refill admitted after the stop: n=%d count=%d reserved=%d err=%v", n, count, reserved, err)
+	pgc.put(cached, cached.memSize())
+	cached.mu.Unlock()
+	tassert.Fatalf(t, len(pgc.m) == 0 && pgc.bytes == 0, "pinned listing was not removed by its last request")
+
+	early := cos.GenUUID()
+	for _, xargs := range []xact.ArgsMsg{{ID: early}, {ID: early, Kind: apc.ActList}} {
+		n := pgc.abort(&xargs)
+		tassert.Fatalf(t, n == 0 && pgc.m[xargs.ID] == nil, "%s: added a terminated listing", xargs.String())
+	}
+	checkPageCacheAccounting(t, pgc)
 }
 
 //
@@ -846,7 +969,7 @@ func TestPageCacheMerge(t *testing.T) {
 		}
 	}
 
-	for _, want := range []int{1, 10, 999, pgcAutoPage} {
+	for _, want := range []int{1, 10, 999, apc.MaxPageSizeAIS} {
 		var (
 			cached = &pgcXact{}
 			calls  = make([]int, ntgts)
@@ -940,11 +1063,14 @@ func checkPageCacheAccounting(t *testing.T, pgc *pgc) {
 	for _, cached := range pgc.m {
 		total += cached.charged
 		reserved += cached.reserved
-		if cached.lsoReqs == 0 {
+		switch {
+		case cached.lsoReqs > 0:
+			tassert.Fatalf(t, cached.idle == nil, "active listing entered eviction queue")
+		case cached.cause != nil:
+			tassert.Fatalf(t, false, "terminated listing outlived its last request")
+		default:
 			idle++
 			tassert.Fatalf(t, cached.idle != nil, "idle listing missing from eviction queue")
-		} else {
-			tassert.Fatalf(t, cached.idle == nil, "active listing entered eviction queue")
 		}
 	}
 	tassert.Fatalf(t, total == pgc.bytes && pgc.bytes >= 0, "accounted %d bytes, expected %d", pgc.bytes, total)
@@ -954,8 +1080,8 @@ func checkPageCacheAccounting(t *testing.T, pgc *pgc) {
 
 func TestPageCacheLifetime(t *testing.T) {
 	pgc := newTestPageCache()
-	active := pgc.get("active")
-	queued := pgc.get("active")
+	active := pgc.get("active", &cmn.Bck{})
+	queued := pgc.get("active", &cmn.Bck{})
 	tassert.Fatalf(t, active == queued && active.lsoReqs == 2, "queued request must pin the same listing")
 	active.mu.Lock()
 	pgc.housekeep(mono.NanoTime() + int64(2*pgc.tunables.idle)) // must not wait on active.mu
@@ -964,12 +1090,13 @@ func TestPageCacheLifetime(t *testing.T) {
 	pgc.put(active, active.memSize())
 	active.mu.Unlock()
 	tassert.Fatalf(t, pgc.m["active"] == queued && queued.lsoReqs == 1, "evicted listing lost its queued request")
-	next := pgc.get("active")
+	next := pgc.get("active", &cmn.Bck{})
 	tassert.Fatalf(t, next == queued, "created a second mutable listing for the same UUID")
 	putTestPageCache(pgc, next)
 	putTestPageCache(pgc, queued)
 	tassert.Fatalf(t, len(pgc.m) == 0 && pgc.bytes == 0, "evicted listing was retained")
-	replacement := pgc.get("active")
+	tassert.Fatalf(t, pgc.cnt.evicted.Load() == 1, "evicted=%d", pgc.cnt.evicted.Load())
+	replacement := pgc.get("active", &cmn.Bck{})
 	tassert.Fatalf(t, replacement != active, "evicted listing was reused")
 	putTestPageCache(pgc, replacement)
 	checkPageCacheAccounting(t, pgc)
@@ -977,6 +1104,21 @@ func TestPageCacheLifetime(t *testing.T) {
 	tassert.Fatalf(t, pgc.m["active"] == replacement, "freshly released listing expired")
 	pgc.housekeep(mono.NanoTime() + int64(2*pgc.tunables.idle))
 	tassert.Fatalf(t, len(pgc.m) == 0 && pgc.bytes == 0, "idle listing did not expire")
+	tassert.Fatalf(t, pgc.cnt.expired.Load() == 1 && pgc.cnt.evicted.Load() == 1,
+		"expired=%d evicted=%d", pgc.cnt.expired.Load(), pgc.cnt.evicted.Load())
+
+	pgc.tunables.evict = 1
+	for _, uuid := range []string{"old1", "old2"} {
+		old := pgc.get(uuid, &cmn.Bck{})
+		old.tgts = []*pgcT{{bytes: 4 * cos.KiB}}
+		putTestPageCache(pgc, old)
+	}
+	released := pgc.get("released", &cmn.Bck{})
+	pgc.tunables.limit = 2 * released.memSize()
+	putTestPageCache(pgc, released)
+	tassert.Fatalf(t, pgc.m["old1"] == nil && pgc.m["old2"] != nil && pgc.m["released"] == nil,
+		"expected old1 trimmed and released refused")
+	tassert.Fatalf(t, pgc.cnt.evicted.Load() == 3, "evicted=%d", pgc.cnt.evicted.Load())
 }
 
 // caller holds cached.mu; use deterministic memory samples for admission tests
@@ -993,7 +1135,7 @@ func TestPageCacheReservationsConcurrent(t *testing.T) {
 	for _, id := range []string{"one", "two"} {
 		wg.Go(func() {
 			for range 100 {
-				cached := pgc.get(id)
+				cached := pgc.get(id, &cmn.Bck{})
 				cached.mu.Lock()
 				if len(cached.tgts) == 0 {
 					cached.tgts = []*pgcT{{esize: 1024}}
@@ -1063,5 +1205,18 @@ func TestPageCacheLogDue(t *testing.T) {
 	tassert.Fatalf(t, !logDue(now+int64(ival)-1), "logged before interval elapsed")
 	tassert.Fatalf(t, logDue(now+int64(ival)), "change not logged after interval")
 	tassert.Fatalf(t, !logDue(now+int64(time.Hour)), "unchanged stats logged")
-	tassert.Fatalf(t, strings.HasPrefix(stats.String(), "page-cache[pages=2 tcalls=0 discarded=0 "), "unexpected %s", stats.String())
+
+	pgc := newTestPageCache()
+	pgc.cnt.pages.Store(2)
+	pgc.cnt.hits.Store(1)
+	pgc.cnt.tcalls.Store(3)
+	pgc.cnt.discarded.Store(4)
+	pgc.cnt.evicted.Store(5)
+	pgc.cnt.expired.Store(6)
+	pgc.bytes, pgc.cost.peak, pgc.cost.kibs = 8, 9, 10
+	pgc.mu.Lock()
+	stats = pgc.snapshot()
+	pgc.mu.Unlock()
+	const line = "page-cache[pages=2 hits=1 tcalls=3 discarded=4 evicted=5 expired=6 listings=0 bytes=8 peak=9 kib-sec=10]"
+	tassert.Fatalf(t, stats.String() == line, "unexpected %s", stats.String())
 }

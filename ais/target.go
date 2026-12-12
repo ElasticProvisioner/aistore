@@ -815,8 +815,12 @@ func (t *target) checkObjVerb(r *http.Request, dpq *dpq) (ecode int, err error) 
 		return t._verifySigned(r, dpq)
 	}
 
-	// 3. signed T2T
-	debug.Assert(net == reqNetCtrl || net == reqNetData)
+	// 3. unmarked on the public net: neither a redirect nor T2T
+	if net == reqNetPub {
+		return http.StatusForbidden, errDirectTargetAccess
+	}
+
+	// 4. signed T2T
 	debug.AssertFunc(func() bool { return !hasRedirectMarker(dpq) })
 
 	return t.checkIntra(r, nil /*smap*/, false /*only primary*/, net)
@@ -1222,14 +1226,20 @@ func (t *target) putObject(w http.ResponseWriter, r *http.Request, dpq *dpq, lom
 
 // DELETE [ { action } ] /v1/objects/bucket-name/object-name
 func (t *target) httpobjdelete(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
-	var msg actMsgExt
-	if err := readJSON(w, r, &msg); err != nil {
-		return
-	}
 	if err := t.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	if !t.verifyObjVerb(w, r, apireq.dpq) {
+	if !t.verifyObjVerb(w, r, apireq.dpq) { // (verify the caller before reading the body)
+		return
+	}
+	// - redirected DELETE carries no body; a client may still replay it with one (chunked: signed as zero length)
+	// - relayed DELETE: body already limited by the proxy
+	if err := cmn.LimitCtrlBody(w, r, cmn.MaxCtrlBodySize); err != nil {
+		t.writeErr(w, r, err)
+		return
+	}
+	var msg actMsgExt
+	if err := readJSON(w, r, &msg); err != nil {
 		return
 	}
 
@@ -1280,6 +1290,13 @@ func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *api
 		t.httpobjhdb(w, r, apireq.dpq)
 		return
 	}
+	if err := apireq.dpq.parse(r.URL.RawQuery); err != nil {
+		t.writeErr(w, r, err)
+		return
+	}
+	if !t.verifyObjVerb(w, r, apireq.dpq) { // (verify the caller before reading the body)
+		return
+	}
 	msg, err := t.readActionMsg(w, r)
 	if err != nil {
 		return
@@ -1287,10 +1304,7 @@ func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *api
 	if msg.Action == apc.ActBlobDl {
 		apireq.after = 1
 	}
-	if t.parseReq(w, r, apireq) != nil {
-		return
-	}
-	if !t.verifyObjVerb(w, r, apireq.dpq) {
+	if t.parseReqNoQuery(w, r, apireq) != nil {
 		return
 	}
 	if err := validateObjPostName(msg, apireq); err != nil {

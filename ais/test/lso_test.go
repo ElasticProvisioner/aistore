@@ -538,6 +538,59 @@ func checkLsoPages(t *testing.T, bp api.BaseParams, bck cmn.Bck, expCnt int, fla
 	}
 }
 
+func TestLsoRecursiveResizedRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags uint64
+	}{
+		{"local", 0},
+		{"remote-cached", apc.LsCached},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testLsoRecursiveResizedRetry(t, tc.flags)
+		})
+	}
+}
+
+func testLsoRecursiveResizedRetry(t *testing.T, flags uint64) {
+	bck := cmn.Bck{Name: trand.String(15), Provider: apc.AIS}
+	if flags == apc.LsCached {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiresRemoteCluster: true})
+		bck.Ns.UUID = tools.RemoteCluster.UUID
+	}
+	m := ioContext{t: t, bck: bck, num: 64, fileSize: 128, skipRemoteEvict: true}
+	m.init(false)
+	tools.CreateBucket(t, m.proxyURL, bck, nil, true)
+	m.puts()
+	slices.Sort(m.objNames)
+	bp := tools.BaseAPIParams(m.proxyURL)
+	msg := &apc.LsoMsg{Flags: flags, PageSize: 1}
+	first, err := api.ListObjectsPage(bp, bck, msg, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(first.Entries) == 1 && first.ContinuationToken == m.objNames[0], "unexpected first page")
+	retry := msg.Clone()
+	second, err := api.ListObjectsPage(bp, bck, msg, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(second.Entries) == 1 && second.Entries[0].Name == m.objNames[1], "unexpected second page")
+
+	// Restart page two at the same marker. The remaining 63 objects fill three pages exactly.
+	retry.PageSize = 21
+	for offset := 1; offset < m.num; offset += 21 {
+		page, err := api.ListObjectsPage(bp, bck, retry, api.ListArgs{})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, len(page.Entries) == 21, "at offset %d: requested %d entries, got %d (next token %q)",
+			offset, retry.PageSize, len(page.Entries), page.ContinuationToken)
+		for i, en := range page.Entries {
+			tassert.Fatalf(t, en.Name == m.objNames[offset+i], "got %q, expected %q", en.Name, m.objNames[offset+i])
+		}
+		wantToken := ""
+		if offset+21 < m.num {
+			wantToken = m.objNames[offset+20]
+		}
+		tassert.Fatalf(t, page.ContinuationToken == wantToken, "got token %q, expected %q", page.ContinuationToken, wantToken)
+	}
+}
+
 func TestLsoExactPageBoundary(t *testing.T) {
 	var (
 		bp = tools.BaseAPIParams()
@@ -556,6 +609,76 @@ func TestLsoExactPageBoundary(t *testing.T) {
 	// 120, 60, 30 divide the total evenly - the last page is full _and_ final;
 	// 50 and 7 leave a partial last page (20 and 1 entries respectively)
 	checkLsoPages(t, bp, m.bck, m.num, 0, []int64{int64(m.num), int64(m.num) / 2, int64(m.num) / 4, 50, 7})
+}
+
+func TestLsoLocalPageSizeLimit(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
+	m := ioContext{t: t, num: apc.MaxPageSizeAIS + 3, fileSize: 128}
+	m.init(false /* cleanup */)
+	tools.CreateBucket(t, m.proxyURL, m.bck, nil, true /* cleanup */)
+	m.puts()
+
+	msg := &apc.LsoMsg{Props: apc.GetPropsName}
+	checkLsoPageSizeLimit(t, tools.BaseAPIParams(m.proxyURL), m.bck, msg, api.ListArgs{}, m.objNames)
+}
+
+func TestLsoRemotePageSizeLimit(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiresRemoteCluster: true, Long: true})
+	m := ioContext{
+		t: t, num: apc.MaxPageSizeAIS + 3, fileSize: 128, skipRemoteEvict: true,
+		bck: cmn.Bck{Name: "lso-page-size-" + cos.GenTie(), Provider: apc.AIS, Ns: cmn.Ns{UUID: tools.RemoteCluster.UUID}},
+	}
+	m.init(false)
+	tools.CreateBucket(t, m.proxyURL, m.bck, nil, true)
+	m.puts()
+
+	bp := tools.BaseAPIParams(m.proxyURL)
+	t.Run("cached", func(t *testing.T) {
+		msg := &apc.LsoMsg{Props: apc.GetPropsName, Flags: apc.LsCached}
+		checkLsoPageSizeLimit(t, bp, m.bck, msg, api.ListArgs{}, m.objNames)
+	})
+	t.Run("nbi", func(t *testing.T) {
+		mode := lsoMode{nbi: true, invName: "inv-" + cos.GenTie(), inventories: make(cos.StrSet)}
+		msg, args := mode.prepare(t, bp, m.bck, &apc.LsoMsg{Props: apc.GetPropsName}, api.ListArgs{})
+		checkLsoPageSizeLimit(t, bp, m.bck, msg, args, m.objNames)
+	})
+}
+
+func checkLsoPageSizeLimit(t *testing.T, bp api.BaseParams, bck cmn.Bck, template *apc.LsoMsg, args api.ListArgs, names []string) {
+	t.Helper()
+	const limit = apc.MaxPageSizeAIS
+	slices.Sort(names)
+
+	for _, tc := range []struct {
+		name     string
+		pageSize int64
+		want     int
+	}{
+		{name: "default", want: limit},
+		{name: "below-limit", pageSize: limit - 1, want: limit - 1},
+		{name: "at-limit", pageSize: limit, want: limit},
+		{name: "above-limit", pageSize: limit * 2, want: limit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := template.Clone()
+			msg.PageSize = tc.pageSize
+			seen := 0
+			for _, want := range []int{tc.want, len(names) - tc.want} {
+				page, err := api.ListObjectsPage(bp, bck, msg, args)
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, len(page.Entries) == want, "expected %d entries, got %d", want, len(page.Entries))
+				for _, entry := range page.Entries {
+					tassert.Fatalf(t, entry.Name == names[seen], "entry %d: expected %q, got %q", seen, names[seen], entry.Name)
+					seen++
+				}
+				token := ""
+				if seen < len(names) {
+					token = names[seen-1]
+				}
+				tassert.Fatalf(t, page.ContinuationToken == token, "expected continuation token %q, got %q", token, page.ContinuationToken)
+			}
+		})
+	}
 }
 
 // n-way mirrored bucket: the copies live on other mountpaths of the same target.

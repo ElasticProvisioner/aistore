@@ -132,23 +132,61 @@ func (p *proxy) destroyNBI(w http.ResponseWriter, r *http.Request, bck *meta.Bck
 	if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
 		return
 	}
+	if p.forwardCP(w, r, am.msg, bck.Name) {
+		return
+	}
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: r.Method, Path: r.URL.Path, Body: am.body}
 	args.req.Query = bck.AddToQuery(nil)
 	args.timeout = 2*cmn.Rom.MaxKeepalive() + cmn.Rom.CplaneOperation()
 	results := p.bcastGroup(args)
 	freeBcArgs(args)
+	var (
+		err, errNotFound error
+		removed          bool
+		nmiss            int
+	)
 	for _, res := range results {
 		if res.err == nil {
+			removed = true
 			continue
 		}
-		err := res.toErr()
-		freeBcastRes(results)
-		p.writeErr(w, r, err)
+		e := res.toErr()
+		if herr := cmn.AsErrHTTP(e); herr != nil && herr.TypeCode == tcodeNotFound {
+			if errNotFound == nil {
+				errNotFound = e
+			}
+			nmiss++
+		} else if err == nil {
+			err = e
+		}
+	}
+	nres := len(results)
+	freeBcastRes(results)
+	switch {
+	case nres == 0:
+		smap := p.owner.smap.get()
+		err = cmn.NewErrNoNodes(apc.Target, smap.CountTargets())
+	case err == nil && !removed:
+		err = errNotFound
+	}
+
+	if errP := p.pgcInvalidate(am.msg.Action, bck, am.msg.Name); err == nil {
+		err = errP
+	}
+	if err != nil {
+		if err == errNotFound {
+			p.writeErr(w, r, err, http.StatusNotFound, Silent)
+		} else {
+			p.writeErr(w, r, err)
+		}
 		return
 	}
-	nlog.Infoln(am.msg.Action, "for bucket", bck.Cname(""), "[", am.msg.Name, "]")
-	freeBcastRes(results)
+	if nmiss > 0 {
+		nlog.Warningln(am.msg.Action, "for bucket", bck.Cname(""), "[", am.msg.Name, "]:", nmiss, "of", nres, "targets had no part of the inventory")
+	} else {
+		nlog.Infoln(am.msg.Action, "for bucket", bck.Cname(""), "[", am.msg.Name, "]")
+	}
 }
 
 //
@@ -241,7 +279,11 @@ func (t *target) destroyNBI(w http.ResponseWriter, r *http.Request, bck *meta.Bc
 	err := rmNBI(msg.Action, bck, msg.Name /*invName*/)
 	nlp.Unlock()
 	if err != nil {
-		t.writeErr(w, r, err)
+		if cos.IsNotExist(err) {
+			t.writeErr(w, r, err, http.StatusNotFound, Silent)
+		} else {
+			t.writeErr(w, r, err)
+		}
 		return
 	}
 	nlog.Infoln(msg.Action, "for bucket", bck.Cname(""), "[", msg.Name, "]")
@@ -253,11 +295,15 @@ func rmNBI(action string, bck *meta.Bck, invName string /*optional*/) error {
 	if err != nil {
 		return err
 	}
-	deadline := mono.NanoTime() + int64(cmn.Rom.MaxKeepalive())
+	var (
+		deadline = mono.NanoTime() + int64(cmn.Rom.MaxKeepalive())
+		found    = invName == ""
+	)
 	for _, info := range nbis {
 		if invName != "" && info.Name != invName {
 			continue
 		}
+		found = true
 		lom := &core.LOM{ObjName: bck.SysObjName(info.Name)}
 		if err := lom.InitBck(meta.SysBckNBI()); err != nil {
 			return err
@@ -279,5 +325,28 @@ func rmNBI(action string, bck *meta.Bck, invName string /*optional*/) error {
 			nlog.Warningln(action, "inventory", info.Name, "for bucket", bck.Cname(""), "[", err, "]")
 		}
 	}
-	return fs.DestroyNBI(action, bck.Bucket(), invName)
+	if !found {
+		// discovery skips manifests with unreadable NBI metadata
+		found = hasNBI(bck, invName)
+	}
+	if err := fs.DestroyNBI(action, bck.Bucket(), invName); err != nil {
+		return err
+	}
+	if !found {
+		return cos.NewErrNotFoundFmt(nil, "inventory %q for bucket %s", invName, bck.Cname(""))
+	}
+	return nil
+}
+
+// check for a named manifest without reading its metadata
+// - any error other than not-exist counts as present (no false 404)
+func hasNBI(bck *meta.Bck, invName string) bool {
+	debug.Assert(invName != "")
+	sysBck, objName := meta.SysBckNBI().Bucket(), bck.SysObjName(invName)
+	for _, mi := range fs.GetAvail() {
+		if err := cos.Stat(mi.MakePathFQN(sysBck, fs.ObjCT, objName)); !cos.IsNotExist(err) {
+			return true
+		}
+	}
+	return false
 }

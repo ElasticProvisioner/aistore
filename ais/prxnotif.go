@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"sync"
 	"time"
@@ -393,32 +394,44 @@ func (n *notifs) done(nl nl.Listener) {
 	n.fin.add(nl, false /*locked*/)
 
 	if nl.IsAborted() {
-		smap := n.p.owner.smap.get()
-		// abort via primary to eliminate redundant intra-cluster messaging-and-handling
-		// TODO: confirm & load-balance
-		doSend := true
-		if smap.Primary != nil { // nil in unit tests
-			debug.AssertFunc(func() bool { return n.p.SID() != smap.Primary.ID() || smap.IsPrimary(n.p.si) })
-			doSend = smap.IsPrimary(n.p.si) ||
-				!smap.IsIC(smap.Primary) // never happens but ok
-		}
-		if doSend {
-			// NOTE: we accept finished notifications even after
-			// `nl` is aborted. Handle locks carefully.
-			args := allocBcArgs()
-			args.req = abortReq(nl)
-			args.network = cmn.NetIntraControl
-			args.timeout = cmn.Rom.MaxKeepalive()
-			args.nodes = []meta.NodeMap{nl.Notifiers()}
-			args.nodeCount = len(args.nodes[0])
-			args.smap = smap
-			args.noResults = true
-			_ = n.p.bcastNodes(args) // (results already discarded)
-			freeBcArgs(args)
-		}
+		n.abortNotifiers(nl)
 	}
 	// may race vs notifs.apply (benign)
 	nl.Callback(nl, time.Now().UnixNano())
+}
+
+// abort via primary to eliminate redundant intra-cluster messaging-and-handling
+// TODO: confirm & load-balance
+func (n *notifs) abortNotifiers(nl nl.Listener) {
+	smap := n.p.owner.smap.get()
+	if !smap.IsPrimary(n.p.si) {
+		return
+	}
+
+	// skip finished notifiers; clone under lock -
+	// finished notifications are still accepted after `nl` is aborted
+	var nodes meta.NodeMap
+	nl.RLock()
+	if nl.ActiveCount() > 0 {
+		nodes = maps.Clone(nl.ActiveNotifiers())
+	}
+	nl.RUnlock()
+	if nodes == nil {
+		return
+	}
+
+	args := allocBcArgs()
+	{
+		args.req = abortReq(nl)
+		args.network = cmn.NetIntraControl
+		args.timeout = cmn.Rom.MaxKeepalive()
+		args.nodes = []meta.NodeMap{nodes}
+		args.nodeCount = len(nodes)
+		args.smap = smap
+		args.noResults = true
+	}
+	_ = n.p.bcastNodes(args) // (results already discarded)
+	freeBcArgs(args)
 }
 
 func abortReq(nl nl.Listener) cmn.HreqArgs {

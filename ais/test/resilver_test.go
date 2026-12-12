@@ -800,7 +800,7 @@ func testGetDuringResilver(t *testing.T, num int, chunked bool) {
 
 	tlog.Logfln("Wait for rebalance (when target %s that has previously lost all mountpaths joins back)", target.StringEx())
 	args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	api.WaitForXaction(bp, &args)
+	tools.WaitForRebalance(bp, &args)
 
 	for _, mp := range mpaths {
 		err = api.EnableMountpath(bp, target, mp)

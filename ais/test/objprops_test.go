@@ -231,7 +231,7 @@ func propsRebalance(t *testing.T, proxyURL string, bck cmn.Bck, objects map[stri
 	removeTarget, _ := smap.GetRandTarget()
 
 	args := &apc.ActValRmNode{DaemonID: removeTarget.ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(baseParams, args)
+	_, err := tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	smap, err = tools.WaitForClusterState(
 		proxyURL,
@@ -246,7 +246,7 @@ func propsRebalance(t *testing.T, proxyURL string, bck cmn.Bck, objects map[stri
 	newobjs := propsUpdateObjects(t, proxyURL, bck, objects, msg, versionEnabled, cksumType)
 
 	args = &apc.ActValRmNode{DaemonID: removeTarget.ID()}
-	rebID, err := api.StopMaintenance(baseParams, args)
+	rebID, err := tools.StopMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	_, err = tools.WaitForClusterState(
 		proxyURL,
@@ -480,25 +480,20 @@ func propsVersion(t *testing.T, bck cmn.Bck, versionEnabled bool, cksumType stri
 			bck:                 bck,
 			num:                 15,
 			fileSize:            cos.KiB,
-			prefix:              "props/obj-",
+			prefix:              "props/" + trand.String(10) + "/obj-",
 			deleteRemoteBckObjs: true,
 		}
 		proxyURL = tools.RandomProxyURL()
 	)
 
 	m.init(true /*cleanup*/)
-	if m.bck.IsRemote() {
-		m.del(-1 /* delete all */)
-	}
 	m.puts()
 	// Read object versions.
-	msg := &apc.LsoMsg{}
+	msg := &apc.LsoMsg{Prefix: m.prefix}
 	msg.AddProps(apc.GetPropsVersion, apc.GetPropsAtime, apc.GetPropsStatus)
 	reslist := testListObjects(t, proxyURL, bck, msg)
-	if reslist == nil {
-		t.Fatalf("Unexpected error: no objects in the bucket %s", bck.String())
-		return
-	}
+	tassert.Fatalf(t, reslist != nil && len(reslist.Entries) == m.num,
+		"expected %d objects under %s", m.num, bck.Cname(m.prefix))
 
 	// PUT objects must have all properties set: atime, cached, version
 	filesList := make(map[string]string)

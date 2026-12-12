@@ -3580,8 +3580,9 @@ func resetGETMidTransfer(t *testing.T, bp api.BaseParams, proxyURL string, bck c
 	redirResp, err := noRedirectClient.Do(req)
 	tassert.CheckFatal(t, err)
 	redirResp.Body.Close()
-	tassert.Fatalf(t, redirResp.StatusCode == http.StatusMovedPermanently,
-		"expected redirect status %d, got %d", http.StatusMovedPermanently, redirResp.StatusCode)
+	// 307 when signed, 301 otherwise
+	tassert.Fatalf(t, redirResp.StatusCode == http.StatusTemporaryRedirect || redirResp.StatusCode == http.StatusMovedPermanently,
+		"expected redirect status %d or %d, got %d", http.StatusTemporaryRedirect, http.StatusMovedPermanently, redirResp.StatusCode)
 	targetGetURL := redirResp.Header.Get(cos.HdrLocation)
 	tassert.Fatalf(t, targetGetURL != "", "empty redirect Location header")
 
@@ -3641,4 +3642,56 @@ func resetGETMidTransfer(t *testing.T, bp api.BaseParams, proxyURL string, bck c
 	tassert.CheckFatal(t, tcpConn.SetLinger(0))
 	tassert.CheckFatal(t, tcpConn.Close())
 	_ = resp.Body.Close()
+}
+
+func TestProxyControlBodies(t *testing.T) {
+	bp := tools.BaseAPIParams()
+	bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+	tools.CreateBucket(t, bp.URL, bck, nil, true /*cleanup*/)
+	data := bytes.Repeat([]byte("stored-data"), 200000) // object data exceeds the default control-body limit
+	client := *bp.Client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	for _, chunked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("chunked=%t", chunked), func(t *testing.T) {
+			objName := trand.String(10)
+			_, err := api.PutObject(&api.PutArgs{BaseParams: bp, Bck: bck, ObjName: objName, Reader: readers.NewBytes(data)})
+			tassert.CheckFatal(t, err)
+			request := func(method string, msg apc.ActMsg, status int) {
+				t.Helper()
+				body := cos.MustMarshal(msg)
+				r, err := http.NewRequestWithContext(t.Context(), method, bp.URL+apc.URLPathObjects.Join(bck.Name, objName)+"?provider=ais", bytes.NewReader(body))
+				tassert.CheckFatal(t, err)
+				if bp.Token != "" {
+					r.Header.Set(apc.HdrAuthorization, apc.AuthenticationTypeBearer+" "+bp.Token)
+				}
+				if chunked {
+					r.ContentLength = -1
+					r.TransferEncoding = []string{"chunked"}
+				}
+				resp, err := client.Do(r)
+				tassert.CheckFatal(t, err)
+				defer resp.Body.Close()
+				got, err := io.ReadAll(resp.Body)
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, resp.StatusCode == status, "%s: expected %d, got %d: %s", method, status, resp.StatusCode, got)
+				tassert.Fatalf(t, resp.Header.Get(cos.HdrLocation) == "", "%s control request was redirected", method)
+			}
+
+			request(http.MethodPatch, apc.ActMsg{Value: cos.StrKVs{"key": "value"}}, http.StatusOK)
+			oversized := apc.ActMsg{Value: cos.StrKVs{"key": strings.Repeat("x", cmn.MaxCtrlBodySize)}}
+			request(http.MethodPatch, oversized, http.StatusRequestEntityTooLarge)
+			request(http.MethodDelete, oversized, http.StatusRequestEntityTooLarge)
+			// POST actions have the larger budget and carry no object data
+			request(http.MethodPost, apc.ActMsg{Action: apc.ActCheckLock, Value: oversized.Value}, http.StatusOK)
+
+			var got bytes.Buffer
+			_, err = api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &got})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, bytes.Equal(got.Bytes(), data), "control request changed object data")
+			request(http.MethodDelete, apc.ActMsg{}, http.StatusOK)
+			_, err = api.GetObject(bp, bck, objName, nil)
+			tassert.Fatalf(t, cmn.IsErrHTTPNotFound(err), "object was not deleted: %v", err)
+		})
+	}
 }

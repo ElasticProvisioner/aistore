@@ -52,7 +52,6 @@ import (
 )
 
 const (
-	ciePrefix  = "cluster integrity error cie#"
 	dfltDetail = "[control-plane]"
 	tagCM      = "recv-clumeta"
 )
@@ -143,6 +142,20 @@ func (h *htrun) parseReq(w http.ResponseWriter, r *http.Request, apireq *apiRequ
 	}
 
 	if apireq.bck, err = newBckFromQ(bckName, apireq.query, apireq.dpq); err != nil {
+		h.writeErr(w, r, err)
+	}
+	return err
+}
+
+// same as parseReq, with the query already parsed (e.g., to verify the caller before reading the body)
+func (h *htrun) parseReqNoQuery(w http.ResponseWriter, r *http.Request, apireq *apiRequest) (err error) {
+	debug.Assert(apireq.dpq != nil)
+	apireq.items, err = h.parseURL(w, r, apireq.prefix, apireq.after, false)
+	if err != nil {
+		return err
+	}
+	bckName := apireq.items[apireq.bckIdx]
+	if apireq.bck, err = newBckFromQ(bckName, nil, apireq.dpq); err != nil {
 		h.writeErr(w, r, err)
 	}
 	return err
@@ -914,7 +927,7 @@ func (h *htrun) call(args *callArgs, smap *smapX) (res *callResult) {
 		return res
 	}
 
-	_doResp(args, req, resp, res)
+	_doResp(args, req, resp, res, isIntra)
 	resp.Body.Close()
 	cmn.HreqFree(req)
 
@@ -971,7 +984,7 @@ func (h *htrun) setIntraHdrs(req *http.Request, smap *smapX, peerPresent bool) {
 // sign an intra-cluster control-plane request with this node's signing key
 func (h *htrun) signIntra(req *http.Request, smap *smapX) {
 	sb := sbAlloc()
-	sv := newSigner(req, h, sb, &h.svs, smap.version())
+	sv := newSigner(req, h, sb, smap.version())
 	sv.sign(h.SID()) // sv.sig points into sb (recycled below)
 
 	// transmit everything the receiver can't derive from the request itself:
@@ -1027,7 +1040,7 @@ func _isPlainHealth(r *http.Request) bool {
 	return r.Method == http.MethodGet && r.URL.Path == apc.URLPathHealth.S
 }
 
-func _doResp(args *callArgs, req *http.Request, resp *http.Response, res *callResult) {
+func _doResp(args *callArgs, req *http.Request, resp *http.Response, res *callResult, isIntra bool) {
 	res.status = resp.StatusCode
 	res.header = resp.Header
 
@@ -1052,7 +1065,7 @@ func _doResp(args *callArgs, req *http.Request, resp *http.Response, res *callRe
 		res.v = args.cresv.newV()
 		args.cresv.read(res, resp.Body)
 	} else if args.req.Method != http.MethodHead { // ref: "response to a HEAD method should not have a body"
-		res.read(resp.Body, resp.ContentLength)
+		res.read(resp.Body, resp.ContentLength, isIntra)
 	}
 }
 
@@ -1181,6 +1194,11 @@ func (h *htrun) bcastNodes(bargs *bcastArgs) sliceResults {
 			}
 			if !bargs.ignoreMaintenance && si.InMaintOrDecomm() {
 				continue
+			}
+			if bargs.minVer != "" && bargs.nodeVer != nil {
+				if ver := bargs.nodeVer(si.ID()); ver != "" && !cos.VersionAtLeast(ver, bargs.minVer) {
+					continue
+				}
 			}
 			wg.Add(1)
 			go f(si)
@@ -1481,6 +1499,11 @@ func (h *htrun) httpdaeget(w http.ResponseWriter, r *http.Request, query url.Val
 	case apc.WhatBMD:
 		body = h.owner.bmd.get()
 	case apc.WhatSmapVote:
+		// intra-control only (primary startup, force-join): carries the full cluster config
+		if net := _reqNet(r); net != reqNetCtrl {
+			h.writeErr(w, r, errReqNet(h, reqNetCtrl, net), http.StatusForbidden)
+			return
+		}
 		var err error
 		body, err = h.cluMeta(cmetaFillOpt{htext: htext, skipPrimeTime: true})
 		if err != nil {
@@ -2067,7 +2090,7 @@ func (h *htrun) extractSmap(payload msPayload, sender string, skipValidation boo
 		return newSmap, msg, nil
 	}
 
-	if err := smap.validateUUID(h.si, newSmap, sender, 50 /* ciError */); err != nil {
+	if err := smap.validateUUID(h.si, newSmap, sender, cieSmapUUIDRecv); err != nil {
 		return newSmap, msg, err // FATAL: cluster integrity error
 	}
 
@@ -2223,7 +2246,7 @@ func (h *htrun) _recvCfg(newConfig *globalConfig, msg *actMsgExt, payload msPayl
 		return newErrDowngrade(h.si, config.String(), newConfig.String())
 	}
 	if config.UUID != "" && config.UUID != newConfig.UUID {
-		err = fmt.Errorf("%s: cluster configs have different UUIDs: (curr %q vs new %q)", ciError(110), config.UUID, newConfig.UUID)
+		err = fmt.Errorf("%s: cluster configs have different UUIDs: (curr %q vs new %q)", ciError(cieConfigUUID), config.UUID, newConfig.UUID)
 		if msg.Action != apc.ActPrimaryForce {
 			return err
 		}
@@ -2324,28 +2347,7 @@ func (h *htrun) join(htext htext, contactURLs []string) (*callResult, error) {
 		return nil, fmt.Errorf("%s (self) - not joining, am primary [%q]", h, primaryURL) // (unlikely)
 	}
 
-	var (
-		candidates               = make([]string, 0, 4+len(contactURLs))
-		selfPublicURL, pubValid  = cos.ParseURL(h.si.URL(cmn.NetPublic))
-		selfIntraURL, intraValid = cos.ParseURL(h.si.URL(cmn.NetIntraControl))
-	)
-	debug.Assertf(pubValid && intraValid, "%q (%t), %q (%t)", selfPublicURL, pubValid, selfIntraURL, intraValid)
-
-	// env first
-	if daemon.EP != "" {
-		candidates = _addCan(daemon.EP, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	}
-
-	candidates = _addCan(primaryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	if psi != nil {
-		candidates = _addCan(psi.URL(cmn.NetPublic), selfPublicURL.Host, selfIntraURL.Host, candidates)
-	}
-	candidates = _addCan(config.Proxy.PrimaryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	candidates = _addCan(config.Proxy.DiscoveryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	candidates = _addCan(config.Proxy.OriginalURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	for _, u := range contactURLs {
-		candidates = _addCan(u, selfPublicURL.Host, selfIntraURL.Host, candidates)
-	}
+	candidates := h.primaryCandidates(config, primaryURL, psi, contactURLs)
 
 	// only the startup join waits for an unresolved hostname; later (re)joins may hold locks
 	var (
@@ -2405,6 +2407,181 @@ func (h *htrun) join(htext htext, contactURLs []string) (*callResult, error) {
 	err := res.err
 	freeCR(res)
 	return res, err
+}
+
+// Find an existing cluster via the given URLs and confirm its primary directly.
+// - return the primary's node state and the number of URLs that reported the cluster; nil if inconclusive
+func (h *htrun) confirmPrimary(urls []string, config *cmn.Config) (out *cos.NodeStateInfo, confirmed int) {
+	if len(urls) == 0 {
+		return nil, 0
+	}
+	timeout := config.Timeout.CplaneOperation.D()
+
+	// (I) discover
+	for _, u := range urls {
+		query := url.Values{apc.QparamClusterInfo: []string{"true"}}
+		nsti := h._tryReqHealth(u, timeout, config, query)
+		if nsti == nil {
+			continue
+		}
+		// peer reports self as primary: stale Smap on their side - inconclusive,
+		// do not count as a confirmation
+		if nsti.Smap.Primary.ID == h.SID() {
+			nlog.Warningf("%s: node at %q reports stale Smap with self as primary - skipping", h, u)
+			continue
+		}
+
+		confirmed++
+		if out == nil {
+			out = nsti
+			continue
+		}
+		if out.Smap.UUID != nsti.Smap.UUID {
+			nlog.Errorf("%s: encountered two different clusters %+v vs %+v - aborting all further attempts", h, out, nsti)
+			return nil, 0
+		}
+		if out.Smap.Version < nsti.Smap.Version {
+			out = nsti // more recent
+		}
+	}
+
+	if out == nil || confirmed == 0 {
+		nlog.Infoln(h.String(), "no existing cluster confirmed")
+		return nil, 0
+	}
+
+	// (II) confirm directly
+	var (
+		primaryURL = out.Smap.Primary.PubURL
+		query      = url.Values{apc.QparamPrimaryCii: []string{"true"}} // with query that combines the two
+	)
+
+	direct := h._tryReqHealth(primaryURL, timeout, config, query)
+	switch {
+	case direct == nil:
+		nlog.Warningf("%s: alleged primary %s at %q did not respond - inconclusive",
+			h, out.Smap.Primary.ID, primaryURL)
+		return nil, 0
+	case direct.Smap.UUID != out.Smap.UUID:
+		nlog.Warningf("%s: UUID mismatch on direct confirmation [%s != %s] - inconclusive",
+			h, direct.Smap.UUID, out.Smap.UUID)
+		return nil, 0
+	case direct.Smap.Primary.ID == h.SID():
+		// alleged primary believes we are primary - cluster never re-elected;
+		// inconclusive for "join as secondary", let primary startup handle it
+		nlog.Warningln(h.String(), "alleged primary at", primaryURL, "self-reports self-as-primary == us - inconclusive")
+		return nil, 0
+	case direct.Smap.Primary.ID != out.Smap.Primary.ID:
+		nlog.Warningf("%s: alleged primary %s self-reports different primary %s - inconclusive",
+			h, out.Smap.Primary.ID, direct.Smap.Primary.ID)
+		return nil, 0
+	case direct.Smap.Version < out.Smap.Version:
+		nlog.Warningf("%s: alleged primary %s reports older Smap v%d than indirect v%d - inconclusive",
+			h, out.Smap.Primary.ID, direct.Smap.Version, out.Smap.Version)
+		return nil, 0
+	}
+
+	out = direct
+
+	debug.Func(func() {
+		_, ok := cos.ParseURL(out.Smap.Primary.PubURL)
+		debug.Assert(ok, "invalid PubURL after direct confirmation: ", out.Smap.Primary.PubURL)
+	})
+	return out, confirmed
+}
+
+// anonymous GET /v1/health (compare with htrun.reqHealth)
+func (h *htrun) _tryReqHealth(u string, timeout time.Duration, config *cmn.Config, q url.Values) *cos.NodeStateInfo {
+	_, valid := cos.ParseURL(u)
+	if !valid {
+		nlog.Warningf("%s: invalid URL %q", h, u)
+		return nil
+	}
+
+	var (
+		empty smapX
+		cargs = allocCargs()
+	)
+	cargs.si = nil
+	cargs.req = cmn.HreqArgs{
+		Method: http.MethodGet,
+		Base:   u,
+		Path:   apc.URLPathHealth.S,
+		Query:  q,
+	}
+	cargs.timeout = timeout
+
+	res := h.call(cargs, &empty)
+	body, status, err := res.bytes, res.status, res.err
+	freeCR(res)
+	freeCargs(cargs)
+
+	if err != nil {
+		if cos.IsErrRetriableConn(err) {
+			nlog.Warningf("%s: node at %q is likely starting up", h, u)
+		} else {
+			nlog.Warningf("%s: node at %q failed health-check: %v(%d)", h, u, err, status)
+		}
+		return nil
+	}
+
+	nsti := &cos.NodeStateInfo{}
+	if e := jsoniter.Unmarshal(body, nsti); e != nil {
+		if len(body) == 0 {
+			nlog.Warningf("%s: empty node-state-info from %s", h, u)
+		} else {
+			ee := fmt.Errorf(cmn.FmtErrUnmarshal+" from %s", h, "node-state-info", cos.BHead(body), e, u)
+			nlog.Warningln(ee)
+		}
+		return nil
+	}
+
+	// structural validation
+	rsmap := &nsti.Smap
+	if !cos.IsValidUUID(rsmap.UUID) || cos.ValidateDaemonID(rsmap.Primary.ID) != nil || rsmap.Version == 0 {
+		nlog.Warningf("%s: node at %q fails validity checks: [uuid %q, pid %q, v%d]",
+			h, u, rsmap.UUID, rsmap.Primary.ID, rsmap.Version)
+		return nil
+	}
+	if cos.IsValidUUID(config.UUID) && rsmap.UUID != config.UUID {
+		nlog.Warningf("%s: skipping node at %q - it's a different cluster: [%q != %q]",
+			h, u, config.UUID, rsmap.UUID)
+		return nil
+	}
+	if rver := nsti.Config.Version; config.Version > rver {
+		nlog.Warningf("%s: skipping node at %q - cannot trust its config [%d > %d]",
+			h, u, config.Version, rver)
+		return nil
+	}
+
+	return nsti
+}
+
+// URLs at which the primary may be reached, in the order of preference
+func (h *htrun) primaryCandidates(config *cmn.Config, primaryURL string, psi *meta.Snode, contactURLs []string) []string {
+	var (
+		candidates               = make([]string, 0, 4+len(contactURLs))
+		selfPublicURL, pubValid  = cos.ParseURL(h.si.URL(cmn.NetPublic))
+		selfIntraURL, intraValid = cos.ParseURL(h.si.URL(cmn.NetIntraControl))
+	)
+	debug.Assertf(pubValid && intraValid, "%q (%t), %q (%t)", selfPublicURL, pubValid, selfIntraURL, intraValid)
+
+	// env first
+	if daemon.EP != "" {
+		candidates = _addCan(daemon.EP, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	}
+
+	candidates = _addCan(primaryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	if psi != nil {
+		candidates = _addCan(psi.URL(cmn.NetPublic), selfPublicURL.Host, selfIntraURL.Host, candidates)
+	}
+	candidates = _addCan(config.Proxy.PrimaryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	candidates = _addCan(config.Proxy.DiscoveryURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	candidates = _addCan(config.Proxy.OriginalURL, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	for _, u := range contactURLs {
+		candidates = _addCan(u, selfPublicURL.Host, selfIntraURL.Host, candidates)
+	}
+	return candidates
 }
 
 // joinAttempt carries the fixed inputs of one join
@@ -2500,7 +2677,7 @@ func (h *htrun) verifyJoinResponse(res *callResult, config *cmn.Config) {
 	if res.err != nil || len(h.joinSecret) == 0 {
 		return
 	}
-	maxSkew := config.Auth.NodeJoinNonceWindow()
+	maxSkew := config.Auth.NonceWindow()
 	res.err = verifyNodeJoin(nodeJoinResponseHMACDomain, h.joinSecret, res.bytes, res.header, maxSkew)
 }
 
@@ -2829,7 +3006,7 @@ func (h *htrun) checkIntra(r *http.Request, smap *smapX, onlyPrimary bool, nets 
 	}
 	net := _reqNet(r)
 	if !_netEq(net, expNet) {
-		err := fmt.Errorf("%s: expected %s request (got %s)", h, reqNetName(expNet), reqNetName(net))
+		err := errReqNet(h, expNet, net)
 		debug.AssertNoErr(err)
 		return http.StatusForbidden, err
 	}
@@ -3043,7 +3220,7 @@ func (h *htrun) newAmsg(amsg *apc.ActMsg, bmd *bucketMD, uuid ...string) *actMsg
 }
 
 // apc.ActMsg c-tor and reader
-// (compare w/ readActionMsgRaw)
+// (compare w/ proxy readCtrlMsg and readCtrlMsgRaw)
 func (*htrun) readActionMsg(w http.ResponseWriter, r *http.Request) (msg *apc.ActMsg, err error) {
 	msg = &apc.ActMsg{}
 	err = cmn.ReadJSON(w, r, msg)
@@ -3057,21 +3234,11 @@ func readJSON(w http.ResponseWriter, r *http.Request, out any) (err error) {
 	if err == nil || err == io.EOF {
 		return nil
 	}
+	if ebody := cmn.CtrlBodyExceeded(r); ebody != nil {
+		cmn.WriteErr(w, r, ebody)
+		return ebody
+	}
 	return cmn.WriteErrJSON(w, r, out, err)
-}
-
-func (h *htrun) readActionMsgRaw(w http.ResponseWriter, r *http.Request) (am actMsgRaw, err error) {
-	am.body, err = cos.ReadAllN(r.Body, r.ContentLength)
-	cos.Close(r.Body)
-	if err != nil {
-		h.writeErr(w, r, err)
-		return am, err
-	}
-	am.msg = &apc.ActMsg{}
-	if err = jsoniter.Unmarshal(am.body, am.msg); err != nil {
-		return am, cmn.WriteErrJSON(w, r, am.msg, err)
-	}
-	return am, nil
 }
 
 // (via apc.WhatNodeStatsAndStatus)

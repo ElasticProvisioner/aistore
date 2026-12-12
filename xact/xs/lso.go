@@ -353,7 +353,7 @@ loop:
 			if r.IsAborted() {
 				// Do() waits on respCh
 				if resp.Err == nil {
-					resp = &LsoRsp{Status: http.StatusInternalServerError, Err: r.AbortErr()}
+					resp = &LsoRsp{Status: http.StatusInternalServerError, Err: cmn.NewErrAborted(r.Name(), "", r.AbortErr())}
 				}
 				r.respCh <- resp
 				break loop
@@ -494,14 +494,6 @@ func (r *LsoXact) Do(msg *apc.LsoMsg) *LsoRsp {
 func (r *LsoXact) doPage() *LsoRsp {
 	// throttle
 	r.adv.Throttle(r.stats.nreq.Inc())
-
-	// repeated request for same page
-	if r.msg.ContinuationToken != "" && r.msg.ContinuationToken == r.token {
-		if !r.walk.done || r.walk.err == nil {
-			page := &cmn.LsoRes{UUID: r.msg.UUID, Entries: r.page, ContinuationToken: r.nextToken}
-			return &LsoRsp{Lst: page, Status: http.StatusOK}
-		}
-	}
 
 	debug.Assert(!r.walk.remote || r.nbi == nil)
 	switch {

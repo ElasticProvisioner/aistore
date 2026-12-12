@@ -593,7 +593,7 @@ func (p *proxy) bmodSetProps(ctx *bmdModifier, clone *bucketMD) (err error) {
 	if replace {
 		// Reserve and persist the rebalance generation before committing BMD.
 		// The final callback installs the listener and distributes both together.
-		ctx.rmdCtx = &rmdModifier{
+		rmdCtx := &rmdModifier{
 			pre: func(_ *rmdModifier, rmd *rebMD) {
 				rmd.inc()
 				rmd.PlacementBMDVersion = clone.version()
@@ -601,9 +601,10 @@ func (p *proxy) bmodSetProps(ctx *bmdModifier, clone *bucketMD) (err error) {
 			p: p, limited: true, bck: bck.Bucket(),
 			smapCtx: &smapModifier{smap: smap, msg: ctx.msg},
 		}
-		if _, err := p.owner.rmd.modify(ctx.rmdCtx); err != nil {
+		if _, err := p.owner.rmd.modify(rmdCtx); err != nil {
 			return fmt.Errorf("failed to persist rebalance metadata (bucket properties unchanged): %w", err)
 		}
+		ctx.rmdCtx = rmdCtx
 	}
 	return nil
 }
@@ -1386,7 +1387,7 @@ func (r *_tcbfin) cb(nl nl.Listener) {
 // create bucket inventory
 //
 
-func (p *proxy) createNBI(msg *apc.ActMsg, bck *meta.Bck) (string, error) {
+func (p *proxy) createNBI(msg *apc.ActMsg, cimsg *apc.CreateNBIMsg, bck *meta.Bck) (string, error) {
 	var (
 		uuid = xact.PrefixInvID + cos.GenUUID()
 		c    = &txnCln{p: p}
@@ -1405,11 +1406,19 @@ func (p *proxy) createNBI(msg *apc.ActMsg, bck *meta.Bck) (string, error) {
 
 	// commit
 	xid, _, err := c.commit(bck, c.cmtTout(false))
+	var errP error
+	if cimsg.Force {
+		errP = p.pgcInvalidate(msg.Action, bck, cos.Left(cimsg.Name, c.uuid))
+	}
 	if err != nil {
 		c.bcastAbort(bck, err)
 		return "", err
 	}
 	debug.Assert(xid == c.uuid, xid, " vs ", c.uuid)
+	if errP != nil {
+		err := fmt.Errorf("%s: %s[%s] started, but failed to invalidate cached listings of %s: %v", p, msg.Action, xid, bck.Cname(""), errP)
+		return "", cmn.NewErrHTTP(nil, err, http.StatusInternalServerError)
+	}
 	return xid, nil
 }
 

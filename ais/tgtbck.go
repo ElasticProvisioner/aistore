@@ -512,7 +512,7 @@ func (t *target) _resolveInvName(w http.ResponseWriter, r *http.Request, bck *me
 
 func (t *target) bckSumm(w http.ResponseWriter, r *http.Request, phase string, bck *meta.Bck, msg *apc.BsummCtrlMsg, dpq *dpq) {
 	if phase == apc.Begin2PC {
-		rns := xreg.RenewBckSummary(bck, msg)
+		rns := xreg.RenewBckSummary(bck, msg, dpq.system)
 		if rns.Err != nil {
 			t.writeErr(w, r, rns.Err, http.StatusInternalServerError, Silent)
 			return
@@ -623,14 +623,14 @@ func (t *target) shardSumm(w http.ResponseWriter, r *http.Request, phase string,
 // DELETE { action } /v1/buckets/bucket-name
 // (evict | delete) (list | range)
 func (t *target) httpbckdelete(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
-	msg := actMsgExt{}
-	if err := readJSON(w, r, &msg); err != nil {
-		return
-	}
 	if err := t.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	if !t.verifyBckVerb(w, r, apireq.dpq) {
+	if !t.verifyBckVerb(w, r, apireq.dpq) { // (verify the caller before reading the body)
+		return
+	}
+	msg := actMsgExt{}
+	if err := readJSON(w, r, &msg); err != nil {
 		return
 	}
 
@@ -715,14 +715,14 @@ func (t *target) httpbckdelete(w http.ResponseWriter, r *http.Request, apireq *a
 
 // POST /v1/buckets/bucket-name
 func (t *target) httpbckpost(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
-	msg, err := t.readAisMsg(w, r)
-	if err != nil {
-		return
-	}
 	if err := t.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	if !t.verifyBckVerb(w, r, apireq.dpq) {
+	if !t.verifyBckVerb(w, r, apireq.dpq) { // (verify the caller before reading the body)
+		return
+	}
+	msg, err := t.readAisMsg(w, r)
+	if err != nil {
 		return
 	}
 

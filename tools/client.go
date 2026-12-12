@@ -22,6 +22,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/nl"
 	"github.com/NVIDIA/aistore/stats"
@@ -307,7 +308,7 @@ func RmTargetSkipRebWait(t *testing.T, proxyURL string, smap *meta.Smap) (*meta.
 		origTgtCnt      = smap.CountActiveTs()
 		args            = &apc.ActValRmNode{DaemonID: removeTarget.ID(), SkipRebalance: true}
 	)
-	_, err := api.StartMaintenance(BaseAPIParams(proxyURL), args)
+	_, err := StartMaintenance(BaseAPIParams(proxyURL), args)
 	tassert.CheckFatal(t, err)
 	newSmap, err := WaitForClusterState(
 		proxyURL,
@@ -734,9 +735,13 @@ func WaitForRebalAndResil(t testing.TB, bp api.BaseParams, timeouts ...time.Dura
 		if err == nil && len(statuses) == 0 {
 			return nil
 		}
-		tlog.Logfln("Waiting for rebalance to complete (timeout %v)", timeout)
+		seen := make(cos.StrSet)
+		for _, status := range statuses {
+			logRebalanceStatus(&status, seen)
+		}
 		// Wait for an empty running set (404), not just one finished rebalance.
 		_, err = api.WaitForStatus(params, &xargs, func(status *nl.Status) (bool, bool, error) {
+			logRebalanceStatus(status, seen)
 			return false, status.IsFinished(), nil
 		})
 		if cmn.IsStatusNotFound(err) {
@@ -754,6 +759,60 @@ func _waitResil(bp api.BaseParams, timeout time.Duration) error {
 	return err
 }
 
+// log generation IDs returned by control APIs without changing their results
+func LogRebalanceID(id string, err error) (string, error) {
+	if err == nil && xact.IsValidRebID(id) {
+		tlog.Logfln("rebalance[%s]", id)
+	}
+	return id, err
+}
+
+// log rebalance ID, if any, along with the current cluster size
+func logRebID(bp api.BaseParams, id string, err error) (string, error) {
+	if err != nil || !xact.IsValidRebID(id) {
+		return id, err
+	}
+	smap, errV := api.GetClusterMap(bp)
+	if errV != nil {
+		tlog.Logfln("rebalance[%s]", id)
+		return id, nil
+	}
+	tlog.Logfln("rebalance[%s]: targets: %d, proxies: %d", id, smap.CountActiveTs(), smap.CountActivePs())
+	return id, nil
+}
+
+// log each observed generation and terminal status while waiting via IC
+func WaitForRebalance(bp api.BaseParams, args *xact.ArgsMsg) error {
+	debug.Assert(args.Kind == apc.ActRebalance)
+	if args.ID != "" {
+		tlog.Logfln("Wait for rebalance[%s]", args.ID)
+	}
+	seen := make(cos.StrSet)
+	_, err := api.WaitForStatus(bp, args, func(status *nl.Status) (bool, bool, error) {
+		logRebalanceStatus(status, seen)
+		return status.IsFinished(), false, nil
+	})
+	// same by-kind 404 handling as api.WaitForXactionIC
+	if args.OnlyRunning && args.ID == "" && cmn.IsStatusNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		tlog.Logfln("Wait for rebalance failed: %v", err)
+	}
+	return err
+}
+
+func logRebalanceStatus(status *nl.Status, seen cos.StrSet) {
+	msg := status.String()
+	if status.IsFinished() {
+		msg = "finished " + msg
+	}
+	if !seen.Contains(msg) {
+		seen.Add(msg)
+		tlog.Logfln("%s", msg)
+	}
+}
+
 func WaitForRebalanceByID(t *testing.T, bp api.BaseParams, rebID string, timeouts ...time.Duration) {
 	if rebID == "" {
 		return
@@ -763,9 +822,8 @@ func WaitForRebalanceByID(t *testing.T, bp api.BaseParams, rebID string, timeout
 	if len(timeouts) > 0 {
 		timeout = timeouts[0]
 	}
-	tlog.Logfln("Wait for rebalance %s", rebID)
 	xargs := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, OnlyRunning: true, Timeout: timeout}
-	_, err := api.WaitForXactionIC(bp, &xargs)
+	err := WaitForRebalance(bp, &xargs)
 	tassert.CheckFatal(t, err)
 }
 

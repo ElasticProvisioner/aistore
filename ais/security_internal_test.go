@@ -6,18 +6,24 @@
 package ais
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/NVIDIA/aistore/ais/s3"
@@ -305,6 +311,160 @@ func TestSignerVerifyRoundTrip(t *testing.T) {
 	if status, err := p.verify(&uBad, orig); err == nil || status != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for tampered path, got status=%d, err=%v", status, err)
 	}
+}
+
+// time-based signing nonce: kind and age arithmetic (incl. 60-bit wrap)
+func TestSignNonce(t *testing.T) {
+	// kind and time
+	n := newNonce()
+	tassert.Fatalf(t, n>>nonceKindShift == nonceKindTime, "expected nonce kind %d, got %d", nonceKindTime, n>>nonceKindShift)
+	age := nonceAge(uint64(time.Now().UnixNano()), n)
+	tassert.Fatalf(t, age >= 0 && age < time.Second, "unexpected nonce age %v", age)
+
+	// age across the 60-bit wrap
+	const wrap = uint64(1) << nonceKindShift
+	tassert.Fatalf(t, nonceAge(wrap+5, wrap-5) == 10, "wrap: expected age 10ns, got %v", nonceAge(wrap+5, wrap-5))
+	tassert.Fatalf(t, nonceAge(wrap-5, wrap+5) == -10, "wrap: expected age -10ns, got %v", nonceAge(wrap-5, wrap+5))
+
+	// check: legacy, unsupported kind, outside window (both directions)
+	var (
+		w   = cmn.SignNonceWindow(cmn.GCO.Get())
+		now = uint64(time.Now().UnixNano())
+	)
+	tassert.CheckFatal(t, checkNonce(12345))
+	tassert.Fatalf(t, checkNonce(2<<nonceKindShift|now&nonceTimeMask) != nil, "expected error for unsupported nonce kind")
+	tassert.CheckFatal(t, checkNonce(nonceKindTime<<nonceKindShift|now&nonceTimeMask))
+	stale := now - uint64(2*w)
+	tassert.Fatalf(t, checkNonce(nonceKindTime<<nonceKindShift|stale&nonceTimeMask) != nil, "expected error for stale nonce")
+	future := now + uint64(2*w)
+	tassert.Fatalf(t, checkNonce(nonceKindTime<<nonceKindShift|future&nonceTimeMask) != nil, "expected error for future nonce")
+}
+
+// signed redirect: rejected when its nonce is outside the window; legacy nonce accepted
+func TestSignerVerifyNonceWindow(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			p, req, u := makeRedirect(t, true /*signVerifyEnabled*/, method, "/v1/objects/bck/obj", "", 999)
+			dst := newTestSnode(t)
+
+			status, err := p.verify(u, req)
+			tassert.Fatalf(t, err == nil && status == 0, "fresh: status=%d, err=%v", status, err)
+
+			// editing the timestamp or downgrading its kind must fail signature verification
+			nonce, err := strconv.ParseUint(u.Query().Get(apc.QparamNonce), svNumBase, 64)
+			tassert.CheckFatal(t, err)
+			for _, edited := range []uint64{nonce + 1, nonce & nonceTimeMask} {
+				uBad := *u
+				q := uBad.Query()
+				q.Set(apc.QparamNonce, strconv.FormatUint(edited, svNumBase))
+				uBad.RawQuery = q.Encode()
+				status, err = p.verify(&uBad, req)
+				tassert.Fatalf(t, err != nil && status == http.StatusUnauthorized, "edited nonce: status=%d, err=%v", status, err)
+			}
+
+			var (
+				w   = cmn.SignNonceWindow(cmn.GCO.Get())
+				now = uint64(time.Now().UnixNano())
+			)
+			for _, tc := range []struct {
+				name  string
+				nonce uint64
+				ok    bool
+			}{
+				{"fresh", newNonce(), true},
+				{"stale", nonceKindTime<<nonceKindShift | (now-uint64(2*w))&nonceTimeMask, false},
+				{"future", nonceKindTime<<nonceKindShift | (now+uint64(2*w))&nonceTimeMask, false},
+				{"legacy", 12345, true},
+				{"unknown-kind", 2<<nonceKindShift | now&nonceTimeMask, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					// utm is current even for the stale nonce; refreshing it cannot extend validity
+					u := signedRedirectNonce(t, p, dst, req, 999, tc.nonce)
+					r := req.Clone(context.WithValue(t.Context(), keyReqNet, reqNetPub))
+					r.URL = u
+					dpq := dpqAlloc()
+					defer dpqFree(dpq)
+					tassert.CheckFatal(t, dpq.parse(u.RawQuery))
+
+					// exercise the target's redirect admission path, beyond the raw verifier
+					tgt := &target{}
+					tgt.owner.smap = p.owner.smap
+					status, err := tgt.checkObjVerb(r, dpq)
+					if tc.ok {
+						tassert.Fatalf(t, err == nil && status == 0, "status=%d, err=%v", status, err)
+					} else {
+						tassert.Fatalf(t, err != nil && status == http.StatusUnauthorized, "status=%d, err=%v", status, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// control requests and stream handshakes enforce the same freshness and legacy rules
+func TestSignedIntraNonceWindow(t *testing.T) {
+	tgt := newTestTarget(t, &cmn.AuthConf{IntraCluster: &cmn.IntraClusterConf{RequestAuth: true}})
+	smap := tgt.owner.smap.get()
+	var (
+		w   = cmn.SignNonceWindow(cmn.GCO.Get())
+		now = uint64(time.Now().UnixNano())
+	)
+	for _, tc := range []struct {
+		name  string
+		nonce uint64
+		ok    bool
+	}{
+		{"fresh", newNonce(), true},
+		{"stale", nonceKindTime<<nonceKindShift | (now-uint64(2*w))&nonceTimeMask, false},
+		{"future", nonceKindTime<<nonceKindShift | (now+uint64(2*w))&nonceTimeMask, false},
+		{"legacy", 12345, true},
+		{"unknown-kind", 2<<nonceKindShift | now&nonceTimeMask, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newReq(http.MethodPost, "/v1/daemon", "")
+			r.Header = make(http.Header)
+			r.Header.Set(apc.HdrSenderSmapVer, smap.vstr)
+			r.Header.Set(apc.HdrSenderNonce, strconv.FormatUint(tc.nonce, 10))
+
+			sb := sbAlloc()
+			defer sbFree(sb)
+			sv := newSigner(r, &tgt.htrun, sb, smap.version())
+			sv.nonce = tc.nonce
+			sv.sign(tgt.SID())
+			r.Header.Set(apc.HdrSenderSig, string(sv.sig))
+			status, err := tgt.verifyIntra(r, tgt.si, tgt.SID(), tgt.si.Name(), smap)
+			tassert.Fatalf(t, (err == nil) == tc.ok, "control: status=%d, err=%v", status, err)
+			if !tc.ok {
+				tassert.Fatalf(t, status == http.StatusUnauthorized, "control: expected 401, got %d", status)
+			}
+
+			const (
+				trname = "nonce-window"
+				sessID = int64(42)
+			)
+			sb.Reset(_streamPayloadSize(trname, tgt.SID()), false)
+			msg := _streamPayload(sb, trname, tgt.SID(), sessID, smap.version(), tc.nonce)
+			raw, err := cos.SignNodeMessage(tgt.nodeKeyPair.SigningKey, msg)
+			tassert.CheckFatal(t, err)
+			r.Header.Set(apc.HdrSenderSig, base64.RawURLEncoding.EncodeToString(raw))
+			r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetData))
+			err = tgt.streamVerify(trname, sessID, tgt.SID(), r)
+			tassert.Fatalf(t, (err == nil) == tc.ok, "stream: %v", err)
+		})
+	}
+}
+
+// sign a redirect with a given nonce (compare w/ redurl)
+func signedRedirectNonce(t *testing.T, p *proxy, dst *meta.Snode, req *http.Request, smapVer int64, nonce uint64) *url.URL {
+	t.Helper()
+	nodeURL := dst.URL(cmn.NetIntraControl)
+	sb := sbAlloc()
+	defer sbFree(sb)
+	sb.Reset(len(nodeURL)+len(req.URL.Path)+len(req.URL.RawQuery)+svOverheadURL, true)
+	sv := newSigner(req, &p.htrun, sb, smapVer)
+	sv.nonce = nonce
+	sv.sign(p.SID())
+	return parseRedirect(t, sv.buildURL(nodeURL, time.Now().UnixNano()))
 }
 
 // S3 copy: the signed redirect binds the copy-source bucket (not the object name)
@@ -873,6 +1033,276 @@ func _setAuth(auth *cmn.AuthConf) {
 	cmn.Rom.Set(&config.ClusterConfig)
 }
 
+// smapvote is intra-control only (carries the full cluster config)
+func TestSmapVoteSecret(t *testing.T) {
+	const secret = "smapvote-test-secret"
+
+	co := mockTarget.owner.config
+	t.Cleanup(func() { mockTarget.owner.config = co })
+
+	tco := &configOwner{globalFpath: filepath.Join(t.TempDir(), "config")}
+	clone := &globalConfig{ClusterConfig: cmn.GCO.Get().ClusterConfig}
+	clone.Auth.Signature = &cmn.AuthSignatureConf{Method: "HS256", Key: cmn.Censored(secret)}
+	clone.Version = 1
+	tassert.CheckFatal(t, tco.persist(clone, nil))
+	mockTarget.owner.config = tco
+
+	for _, net := range []reqNet{reqNetPub, reqNetData, reqNetCtrl} {
+		t.Run(reqNetName(net), func(t *testing.T) {
+			q := url.Values{apc.QparamWhat: []string{apc.WhatSmapVote}}
+			req := httptest.NewRequest(http.MethodGet, apc.URLPathDae.S+"?"+q.Encode(), http.NoBody)
+			req = req.WithContext(context.WithValue(req.Context(), keyReqNet, net))
+			w := httptest.NewRecorder()
+			mockTarget.htrun.httpdaeget(w, req, q, mockTarget)
+			if net != reqNetCtrl {
+				tassert.Fatalf(t, w.Code == http.StatusForbidden, "expected status 403, got %d: %s", w.Code, w.Body.String())
+				tassert.Fatalf(t, !strings.Contains(w.Body.String(), secret), "secret in the response: %s", w.Body.String())
+				return
+			}
+			tassert.Fatalf(t, w.Code == http.StatusOK, "expected status 200, got %d: %s", w.Code, w.Body.String())
+			cm := &cluMeta{}
+			tassert.CheckFatal(t, jsoniter.Unmarshal(w.Body.Bytes(), cm))
+			tassert.Fatalf(t, cm.Config != nil && cm.Config.Auth.Signature != nil, "missing auth signature in %s", w.Body.String())
+			got := string(cm.Config.Auth.Signature.Key)
+			tassert.Fatalf(t, got == secret, "expected key %q, got %q", secret, got)
+		})
+	}
+}
+
+// what=bmd&renamedlb=<bucket>: intra-control only, from a target, to the primary
+func TestRenamedLBIntraTarget(t *testing.T) {
+	p := newTestProxy(t, false /*requestAuthConfigured*/)
+	tsi := newTestSnode(t)
+	psi := newSnode("p2", apc.Proxy)
+
+	smap := p.owner.smap.get().clone()
+	smap.Tmap = meta.NodeMap{tsi.ID(): tsi}
+	smap.Pmap[psi.ID()] = psi
+	p.owner.smap.put(smap)
+
+	get := func(net reqNet, sender *meta.Snode) int {
+		q := url.Values{apc.QparamWhat: []string{apc.WhatBMD}, whatRenamedLB: []string{"renamed"}}
+		req := httptest.NewRequest(http.MethodGet, apc.URLPathDae.S+"?"+q.Encode(), http.NoBody)
+		if sender != nil {
+			req.Header.Set(apc.HdrSenderID, sender.ID())
+			req.Header.Set(apc.HdrSenderName, sender.Name())
+		}
+		req = req.WithContext(context.WithValue(req.Context(), keyReqNet, net))
+		w := httptest.NewRecorder()
+		p.httpdaeget(w, req)
+		return w.Code
+	}
+
+	for _, test := range []struct {
+		name   string
+		net    reqNet
+		sender *meta.Snode
+		status int
+	}{
+		{"public", reqNetPub, tsi, http.StatusForbidden},
+		{"intra-data", reqNetData, tsi, http.StatusForbidden},
+		{"proxy-sender", reqNetCtrl, psi, http.StatusForbidden}, // incl. public request via /v1/reverse
+		{"no-sender", reqNetCtrl, nil, http.StatusBadRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			code := get(test.net, test.sender)
+			tassert.Fatalf(t, code == test.status, "expected status %d, got %d", test.status, code)
+		})
+	}
+
+	// renamed bucket: uname (see cmn.Bck.MakeUname) or name only (older targets)
+	t.Run("uname", func(t *testing.T) {
+		for _, b := range []cmn.Bck{
+			{Name: "renamed", Provider: apc.AIS},
+			{Name: "renamed", Provider: apc.AIS, Ns: cmn.Ns{Name: "ns"}},
+		} {
+			bck, err := renamedLB(string(b.MakeUname("")))
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, bck.Bucket().Equal(&b), "expected %s, got %s", b.Cname(""), bck.Cname(""))
+		}
+		bck, err := renamedLB("renamed")
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, bck.Bucket().Equal(&cmn.Bck{Name: "renamed", Provider: apc.AIS}), "legacy name-only: got %s", bck.Cname(""))
+
+		remais := cmn.Bck{Name: "renamed", Provider: apc.AIS, Ns: cmn.Ns{UUID: "uuid", Name: "ns"}}
+		_, err = renamedLB(string(remais.MakeUname("")))
+		tassert.Fatalf(t, err != nil, "expected error for %s", remais.Cname(""))
+	})
+
+	// target sender, non-primary: target retries (with updated Smap)
+	t.Run("non-primary", func(t *testing.T) {
+		smap := p.owner.smap.get().clone()
+		smap.Primary = psi
+		p.owner.smap.put(smap)
+		code := get(reqNetCtrl, tsi)
+		tassert.Fatalf(t, code == http.StatusServiceUnavailable, "expected status %d, got %d", http.StatusServiceUnavailable, code)
+	})
+}
+
+// public /v1/reverse/daemon: relay supported node-level requests and nothing else
+func TestReversePubAllowed(t *testing.T) {
+	p := newTestProxy(t, false /*requestAuthConfigured*/)
+	tsi := newTestSnode(t)
+	smap := p.owner.smap.get().clone()
+	smap.Tmap = meta.NodeMap{tsi.ID(): tsi}
+	p.owner.smap.put(smap)
+
+	rt := &revRecorder{}
+	rawURL := tsi.URL(cmn.NetIntraControl)
+	u, err := url.Parse(rawURL)
+	tassert.CheckFatal(t, err)
+	rproxy := httputil.NewSingleHostReverseProxy(u)
+	rproxy.Transport = rt
+	p.rproxy.nodes.Store(tsi.ID(), &singleRProxy{rp: rproxy, u: rawURL})
+
+	type revReq struct {
+		method, item, what string
+		msg                *apc.ActMsg
+		body               string
+		status             int
+	}
+	var (
+		// expected public API, independent of revPub* allowlists
+		expectedWhat = [...]string{
+			apc.WhatNodeConfig, apc.WhatSmap, apc.WhatBMD, apc.WhatSnode, apc.WhatLog,
+			apc.WhatNodeStats, apc.WhatNodeStatsAndStatus, apc.WhatMetricNames, apc.WhatSysInfo,
+			apc.WhatMountpaths, apc.WhatDiskRWUtilCap, apc.WhatRemoteAIS,
+			apc.WhatSoftwareVersion, apc.WhatCertificate,
+		}
+		expectedActions = [...]string{apc.ActResetConfig, apc.ActRotateLogs, apc.ActResetStats}
+		allowed         = []revReq{
+			{method: http.MethodPut, body: ` {"action":"shutdown","action":"reset-stats","value":false} `},
+			{method: http.MethodPut, body: `{"action":"shutdown","ACTION":"reset-stats","value":false}`},
+			{method: http.MethodPut, body: `{"act\u0069on":"reset-stats","value":false}`},
+			{method: http.MethodPut, body: `{"action":"reset-stats","value":{"action":"shutdown","nested":[1,{"x":true}]}}`},
+			{method: http.MethodPut, item: apc.ActSetConfig},
+			{method: http.MethodPut, item: apc.Mountpaths, msg: &apc.ActMsg{Action: apc.ActMountpathEnable, Value: "/tmp/mp"}},
+			{method: http.MethodPost, item: apc.Mountpaths, msg: &apc.ActMsg{Action: apc.ActMountpathRescan, Value: "/tmp/mp"}},
+			{method: http.MethodDelete, item: apc.Mountpaths, msg: &apc.ActMsg{Action: apc.ActMountpathDetach, Value: "/tmp/mp"}},
+		}
+		denied = []revReq{
+			{method: http.MethodPut, body: `{"action":"reset-stats","action":null,"value":false}`},
+			{method: http.MethodPut, body: `{"action":"reset-stats","action":"shutdown"}`},
+			{method: http.MethodPut, body: `{"action":"reset-stats","ACTION":"shutdown"}`},
+			{method: http.MethodPut, body: `{"value":{"action":"reset-stats"}}`},
+			{method: http.MethodPut, body: `{"action":123}`, status: http.StatusBadRequest},
+			{method: http.MethodPut, body: `{"action":123,"action":"reset-stats"}`, status: http.StatusBadRequest},
+			{method: http.MethodPut, body: `{"action":"reset-stats","value":[}`, status: http.StatusBadRequest},
+			{method: http.MethodPut, body: `{"action":"reset-stats"} {}`, status: http.StatusBadRequest},
+			// intra-cluster `what`s
+			{method: http.MethodGet, what: apc.WhatSmapVote},
+			{method: http.MethodGet, what: apc.WhatXactStats},
+			{method: http.MethodGet, what: apc.WhatICBundle},
+			{method: http.MethodGet},
+			{method: http.MethodGet, item: "any", what: apc.WhatSmapVote},
+			{method: http.MethodGet, item: apc.Mountpaths, what: apc.WhatSmap},
+			// intra-cluster action messages
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActStartMaintenance}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActShutdownNode}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActShutdownCluster}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActDecommissionNode}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActDecommissionCluster}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActRmNodeUnsafe}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActReloadBackendCreds}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActClearLcache}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActXactStop}},
+			{method: http.MethodPut, msg: &apc.ActMsg{Action: apc.ActSetConfig}},
+			{method: http.MethodPut, msg: &apc.ActMsg{}},
+			// intra-cluster URL path items
+			{method: http.MethodPut, item: apc.Proxy + "/" + testProxyID},
+			{method: http.MethodPut, item: apc.ActEnableBackend + "/" + apc.AWS + "/" + apc.Begin2PC},
+			{method: http.MethodPut, item: apc.ActDisableBackend + "/" + apc.AWS + "/" + apc.Commit2PC},
+			{method: http.MethodPut, item: apc.LoadX509},
+			{method: http.MethodPost, item: apc.AdminJoin},
+			{method: http.MethodPost, item: apc.ActPrimaryForce},
+			{method: http.MethodPost},
+			{method: http.MethodDelete},
+		}
+	)
+	for _, what := range expectedWhat {
+		allowed = append(allowed, revReq{method: http.MethodGet, what: what})
+	}
+	for _, action := range expectedActions {
+		allowed = append(allowed, revReq{method: http.MethodPut, msg: &apc.ActMsg{Action: action, Value: false}})
+	}
+
+	do := func(rr *revReq) (*httptest.ResponseRecorder, []byte) {
+		path := apc.URLPathReverseDae.S
+		if rr.item != "" {
+			path += "/" + rr.item
+		}
+		if rr.what != "" {
+			path += "?" + url.Values{apc.QparamWhat: []string{rr.what}}.Encode()
+		}
+		body := []byte(rr.body)
+		if rr.msg != nil {
+			body = cos.MustMarshal(rr.msg)
+		}
+		req := httptest.NewRequest(rr.method, path, bytes.NewReader(body))
+		req.Header.Set(apc.HdrNodeID, tsi.ID())
+		req = req.WithContext(context.WithValue(req.Context(), keyReqNet, reqNetPub))
+		w := httptest.NewRecorder()
+		rt.reset()
+		p.revPubHandler(w, req)
+		return w, body
+	}
+
+	for i := range allowed {
+		rr := &allowed[i]
+		w, body := do(rr)
+		tassert.Fatalf(t, w.Code == http.StatusOK, "%+v: expected status 200, got %d: %s", rr, w.Code, w.Body.String())
+		reached, rbody := rt.get()
+		tassert.Fatalf(t, reached, "%+v: not relayed", rr)
+		tassert.Fatalf(t, bytes.Equal(rbody, body), "%+v: relayed body %q, expected %q", rr, rbody, body)
+	}
+	for i := range denied {
+		rr := &denied[i]
+		w, _ := do(rr)
+		status := rr.status
+		if status == 0 {
+			status = http.StatusForbidden
+		}
+		tassert.Fatalf(t, w.Code == status, "%+v: expected status %d, got %d: %s", rr, status, w.Code, w.Body.String())
+		reached, _ := rt.get()
+		tassert.Fatalf(t, !reached, "%+v: relayed", rr)
+	}
+}
+
+// records the relayed request (body included) and responds 200
+type revRecorder struct {
+	body    []byte
+	mu      sync.Mutex
+	reached bool
+}
+
+func (rt *revRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body []byte
+	if req.Body != nil {
+		b, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		req.Body.Close()
+		body = b
+	}
+	rt.mu.Lock()
+	rt.reached, rt.body = true, body
+	rt.mu.Unlock()
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: req}, nil
+}
+
+func (rt *revRecorder) reset() {
+	rt.mu.Lock()
+	rt.reached, rt.body = false, nil
+	rt.mu.Unlock()
+}
+
+func (rt *revRecorder) get() (bool, []byte) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.reached, rt.body
+}
+
 func _daePub(method, what string) *httptest.ResponseRecorder {
 	u := apc.URLPathDae.S
 	if what != "" {
@@ -1057,4 +1487,118 @@ func TestSetIntraHdrs_ClearsRelayedSenderHdrs(t *testing.T) {
 	hp.setIntraHdrs(reqp, hp.owner.smap.get(), true /*peer present*/)
 	got := reqp.Header.Get(apc.HdrSenderIsPrimary)
 	tassert.Errorf(t, got == "true", "%s: got %q, expected %q", apc.HdrSenderIsPrimary, got, "true")
+}
+
+func TestProxyCtrlBodyLimit(t *testing.T) {
+	p := &proxy{}
+	for _, test := range []struct {
+		name        string
+		size, limit int
+		status      int
+	}{
+		{"default-exact", cmn.MaxCtrlBodySize, cmn.MaxCtrlBodySize, http.StatusOK},
+		{"default-over", cmn.MaxCtrlBodySize + 1, cmn.MaxCtrlBodySize, http.StatusRequestEntityTooLarge},
+		{"large-allowed", 2 * cos.MiB, cmn.MaxLargeCtrlBodySize, http.StatusOK},
+	} {
+		for _, chunked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/chunked=%t", test.name, chunked), func(t *testing.T) {
+				const envelope = `{"action":""}`
+				body := `{"action":"` + strings.Repeat("x", test.size-len(envelope)) + `"}`
+				r := httptest.NewRequest(http.MethodPost, apc.URLPathClu.S, strings.NewReader(body))
+				if chunked {
+					r.ContentLength = -1
+				}
+				r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
+				w := httptest.NewRecorder()
+				msg, err := p.readCtrlMsg(w, r, int64(test.limit))
+				tassert.Fatalf(t, w.Code == test.status, "expected %d, got %d: %v", test.status, w.Code, err)
+				if test.status == http.StatusOK {
+					tassert.CheckFatal(t, err)
+					tassert.Fatalf(t, len(msg.Action) == test.size-len(envelope), "truncated action")
+				} else {
+					tassert.Fatalf(t, cmn.IsErrReqBodyTooLarge(err), "lost body limit error: %v", err)
+				}
+			})
+		}
+	}
+	t.Run("known-large-over", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, apc.URLPathClu.S, http.NoBody)
+		r.ContentLength = cmn.MaxLargeCtrlBodySize + 1
+		r.Body = io.NopCloser(iotest.ErrReader(errors.New("must not read")))
+		r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
+		w := httptest.NewRecorder()
+		_, err := p.readCtrlMsg(w, r, cmn.MaxLargeCtrlBodySize)
+		tassert.Fatalf(t, w.Code == http.StatusRequestEntityTooLarge && cmn.IsErrReqBodyTooLarge(err), "expected early rejection: %d, %v", w.Code, err)
+	})
+	t.Run("intra-unlimited", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, apc.URLPathClu.S, strings.NewReader(`{"action":"trusted"}`))
+		r.ContentLength = -1
+		r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetCtrl))
+		msg, err := p.readCtrlMsg(httptest.NewRecorder(), r, 1)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, msg.Action == "trusted", "unexpected intra-cluster request")
+	})
+}
+
+func TestProxyLimitRelayBody(t *testing.T) {
+	p := &proxy{}
+	t.Run("known-no-read", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPatch, "/v1/objects/bck/obj", http.NoBody)
+		r.ContentLength = 10
+		r.Body = io.NopCloser(iotest.ErrReader(errors.New("must not read")))
+		tassert.CheckFatal(t, p.limitRelayBody(httptest.NewRecorder(), r))
+	})
+	t.Run("chunked-replay", func(t *testing.T) {
+		const body = `{"action":"set-custom","value":{"key":"value"}}`
+		r := httptest.NewRequest(http.MethodPatch, "/v1/objects/bck/obj", strings.NewReader(body))
+		r.ContentLength = -1
+		r.TransferEncoding = []string{"chunked"}
+		r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
+		tassert.CheckFatal(t, p.limitRelayBody(httptest.NewRecorder(), r))
+		tassert.Fatalf(t, r.ContentLength == int64(len(body)) && len(r.TransferEncoding) == 0, "incorrect relay framing")
+		got, err := io.ReadAll(r.Body)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, string(got) == body, "relay changed the control body")
+	})
+}
+
+func TestReversePubBodyLimit(t *testing.T) {
+	p := newTestProxy(t, false /*requestAuthConfigured*/)
+	tsi := newTestSnode(t)
+	smap := p.owner.smap.get().clone()
+	smap.Tmap = meta.NodeMap{tsi.ID(): tsi}
+	p.owner.smap.put(smap)
+	rt := &revRecorder{}
+	u, err := url.Parse(tsi.URL(cmn.NetIntraControl))
+	tassert.CheckFatal(t, err)
+	rproxy := httputil.NewSingleHostReverseProxy(u)
+	rproxy.Transport = rt
+	p.rproxy.nodes.Store(tsi.ID(), &singleRProxy{rp: rproxy, u: u.String()})
+
+	for _, chunked := range []bool{false, true} {
+		for _, large := range []bool{false, true} {
+			t.Run(fmt.Sprintf("chunked=%t/large=%t", chunked, large), func(t *testing.T) {
+				body := `{"key":"value"}`
+				if large {
+					body = strings.Repeat("x", cmn.MaxCtrlBodySize+1)
+				}
+				r := httptest.NewRequest(http.MethodPut, apc.URLPathReverseDae.Join(apc.ActSetConfig), strings.NewReader(body))
+				if chunked {
+					r.ContentLength = -1
+					r.TransferEncoding = []string{"chunked"}
+				}
+				r.Header.Set(apc.HdrNodeID, tsi.ID())
+				r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
+				w := httptest.NewRecorder()
+				rt.reset()
+				p.revPubHandler(w, r)
+				reached, got := rt.get()
+				if large {
+					tassert.Fatalf(t, w.Code == http.StatusRequestEntityTooLarge && !reached, "oversized request relayed: status=%d", w.Code)
+				} else {
+					tassert.Fatalf(t, w.Code == http.StatusOK && reached && string(got) == body, "control body not relayed intact: status=%d", w.Code)
+				}
+			})
+		}
+	}
 }
