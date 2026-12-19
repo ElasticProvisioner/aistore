@@ -1022,6 +1022,42 @@ func TestRemoteAISRateLimitError(t *testing.T) {
 	}
 }
 
+func TestRateLimitFrontendFlood(t *testing.T) {
+	const (
+		perProxy = 20 // tokens per minute
+		flood    = 3 * time.Second
+	)
+	var (
+		bck      = cmn.Bck{Name: "rl-flood-" + cos.GenTie(), Provider: apc.AIS}
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+		smap     = tools.GetClusterMap(t, proxyURL)
+		objName  = "flood"
+	)
+	tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{RateLimit: &cmn.RateLimitConfToSet{
+		Frontend: &cmn.BurstyToSet{RateLimitBaseToSet: cmn.RateLimitBaseToSet{
+			Enabled: apc.Ptr(true), MaxTokens: apc.Ptr(perProxy * smap.CountActivePs()),
+			Interval: apc.Ptr(cos.Duration(time.Minute)),
+		}, Size: apc.Ptr(1)},
+	}}, true /*cleanup*/)
+	tassert.CheckFatal(t, tools.PutObjRR(bp, bck, objName, cos.KiB, cos.ChecksumNone))
+
+	var granted, rejected int
+	for started := time.Now(); time.Since(started) < flood; {
+		_, err := api.GetObject(bp, bck, objName, nil)
+		if err == nil {
+			granted++
+			continue
+		}
+		tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusTooManyRequests, "expected 429, got %v", err)
+		rejected++
+	}
+	maximum := perProxy + perProxy*int(flood/time.Second)/60 + 1
+	tlog.Logfln("%s: %d GETs granted and %d rejected in %v (at most %d expected)", bck.Cname(""), granted, rejected, flood, maximum)
+	tassert.Fatalf(t, granted > 0 && granted <= maximum && rejected > 0, "%d GETs granted and %d rejected in %v, expected between 1 and %d granted",
+		granted, rejected, flood, maximum)
+}
+
 func TestInvalidNumWorkers(t *testing.T) {
 	const errInvalid = "invalid num-workers"
 	var (
@@ -1488,22 +1524,23 @@ func TestPrefetchRetryRemoteAIS(t *testing.T) {
 func TestPrefetchRange(t *testing.T) {
 	var (
 		m = ioContext{
-			t:        t,
-			bck:      cliBck,
-			num:      200,
-			fileSize: cos.KiB,
-			prefix:   "regressionList/obj-",
-			ordered:  true,
+			t:               t,
+			bck:             cliBck,
+			num:             200,
+			fileSize:        cos.KiB,
+			prefix:          "prefetch-range/" + trand.String(12) + "/",
+			skipRemoteEvict: true,
+			ordered:         true,
 		}
-		proxyURL      = tools.RandomProxyURL(t)
-		bp            = tools.BaseAPIParams(proxyURL)
 		prefetchRange = "{1..150}"
 		bck           = cliBck
 	)
 
 	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, RemoteBck: true, Bck: bck})
 
-	m.initAndSaveState(true /*cleanup*/)
+	m.initAndSaveState(false /*cleanup*/)
+	t.Cleanup(func() { m.del(-1, 0) })
+	bp := tools.BaseAPIParams(m.proxyURL)
 
 	m.expectTargets(2)
 	m.puts()
@@ -1561,7 +1598,7 @@ func TestPrefetchRange(t *testing.T) {
 	} else {
 		var count int
 		for _, e := range lst.Entries {
-			s := e.Name[len(m.prefix):] // "obj-"
+			s := e.Name[len(m.prefix):]
 			idx, err := strconv.Atoi(s)
 			if err == nil && idx >= 1 && idx <= 150 {
 				count++

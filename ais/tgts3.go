@@ -62,7 +62,7 @@ func (t *target) s3Handler(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodHead:
-		t.headObjS3(w, r, apiItems) // (not using dpq when intra_control sign/verify disabled)
+		t.headObjS3(w, r, apiItems, dpq)
 	case http.MethodGet:
 		t.getObjS3(w, r, apiItems, dpq)
 	case http.MethodPut:
@@ -333,7 +333,7 @@ func (t *target) getObjS3(w http.ResponseWriter, r *http.Request, items []string
 
 // HEAD /s3/<bucket-name>/<object-name> (TODO: s3.HdrMptCnt)
 // See: https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html
-func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []string) {
+func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []string, dpq *dpq) {
 	bucket := items[0]
 	bck, ecode, err := meta.InitByNameOnly(bucket, t.owner.bmd)
 	if err != nil {
@@ -351,10 +351,37 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 		return
 	}
-	exists := true
-	err = lom.Load(true /*cache it*/, false /*locked*/)
+
+	var (
+		hdr              = w.Header()
+		resp             = rsphdr{hdr: hdr, lom: lom, s3: true, ctype: true}
+		source    s3.OAH = lom
+		op        cmn.ObjAttrs
+		v         s3.Validators
+		conds     = s3.HasReadConds(r.Header)
+		versionID = dpq.get(s3.QparamVersionID)
+		lock      = conds || versionID != ""
+		cold      bool
+	)
+	// select the version and read its validators under the same read lock
+	if lock {
+		lom.Lock(false)
+	}
+	err = lom.Load(true /*cache it*/, lock /*locked*/)
+	if err == nil {
+		cold = versionID != "" && !versionMatches(lom.Bck(), lom, versionID)
+		if !cold {
+			op = *lom.ObjAttrs()
+			if conds {
+				v = s3.GetValidators(lom)
+			}
+		}
+	}
+	if lock {
+		lom.Unlock(false)
+	}
 	if err != nil {
-		exists = false
+		cold = true
 		if !cos.IsNotExist(err) {
 			s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 			return
@@ -366,15 +393,17 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 		}
 	}
 
-	var (
-		hdr = w.Header()
-		op  cmn.ObjAttrs
-	)
-	if exists {
-		op = *lom.ObjAttrs()
-	} else {
-		// cold HEAD
-		objAttrs, ecode, err := t.HeadCold(context.Background(), lom, r)
+	if cold {
+		var (
+			objAttrs *cmn.ObjAttrs
+			ecode    int
+			err      error
+		)
+		if versionID != "" {
+			objAttrs, ecode, err = t.headColdVersion(lom, r, versionID, dpq.latestVer)
+		} else {
+			objAttrs, ecode, err = t.HeadCold(context.Background(), lom, r)
+		}
 		if err != nil {
 			ei := s3.ErrInfo{Err: err, Status: ecode}
 			if ecode == http.StatusNotFound {
@@ -384,14 +413,21 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 			return
 		}
 		op = *objAttrs
+		source, resp.oa = &op, &op
+		if conds {
+			v = s3.GetValidators(source)
+		}
 	}
 
-	custom := op.GetCustomMD()
-	lom.SetCustomMD(custom)
-
 	// set s3 response headers
-	rsphdr := rsphdr{hdr: hdr, lom: lom, size: op.Size, s3: true, ctype: true}
-	rsphdr.set()
+	resp.size = op.Size
+	if conds {
+		if s3ReadConds(w, r, source, v) {
+			return
+		}
+		resp.v = &v // respond with the validators that passed
+	}
+	resp.set()
 
 	// - https://docs.aws.amazon.com/AmazonS3/latest/dev/UsingMetadata.html
 	// - https://docs.aws.amazon.com/AmazonS3/latest/API/RESTCommonResponseHeaders.html
@@ -400,6 +436,53 @@ func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []strin
 		hdr[cos.S3MetadataChecksumType] = []string{cksum.Ty()}
 		hdr[cos.S3MetadataChecksumVal] = []string{cksum.Val()}
 	}
+}
+
+// S3 request with preconditions (If-Match et al.)
+func (dpq *dpq) s3conds(rhdr http.Header) bool { return dpq.isS3 && s3.HasReadConds(rhdr) }
+
+// HEAD with version ID when the in-cluster copy is absent or differs:
+// check the current remote object (latest-ver only) and require an exact match
+func (t *target) headColdVersion(lom *core.LOM, r *http.Request, versionID string, latestVer bool) (*cmn.ObjAttrs, int, error) {
+	if !_validateWarmGet(lom, latestVer) || s3SignedVersionRead(lom, r) {
+		return nil, http.StatusNotImplemented, errVersionNA(versionID)
+	}
+	// current object: do not forward the (versioned) request
+	oa, ecode, err := t.HeadCold(context.Background(), lom, nil)
+	if err != nil {
+		return nil, ecode, err
+	}
+	if !versionMatches(lom.Bck(), oa, versionID) {
+		return nil, http.StatusNotImplemented, errVersionNA(versionID)
+	}
+	return oa, 0, nil
+}
+
+func writeErrVersionS3(w http.ResponseWriter, r *http.Request, versionID string) {
+	s3.WriteErr(w, r, s3.ErrInfo{Err: errVersionNA(versionID), Status: http.StatusNotImplemented})
+}
+
+// a backend signature for a specific version cannot authorize a read of the current version
+func s3SignedVersionRead(lom *core.LOM, r *http.Request) bool {
+	return lom.Bck().IsRemoteS3() && lom.IsFeatureSet(feat.S3PresignedRequest) && s3.HasSignatureV4(r)
+}
+
+// GET and HEAD: when a precondition does not hold, write 304 or 412 and return true
+func s3ReadConds(w http.ResponseWriter, r *http.Request, oah s3.OAH, v s3.Validators) bool {
+	return writeS3ReadCond(w, r, oah, v, s3.EvalReadConds(r.Header, v))
+}
+
+func writeS3ReadCond(w http.ResponseWriter, r *http.Request, oah s3.OAH, v s3.Validators, status int) bool {
+	switch status {
+	case http.StatusNotModified:
+		s3.SetS3Headers(w.Header(), oah, v)
+		w.WriteHeader(http.StatusNotModified)
+	case http.StatusPreconditionFailed:
+		s3.WriteErr(w, r, s3.PreconditionFailed())
+	default:
+		return false
+	}
+	return true
 }
 
 // DELETE /s3/<bucket-name>/<object-name>

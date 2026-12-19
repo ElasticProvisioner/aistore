@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/archive"
@@ -101,10 +103,11 @@ type (
 		verchanged bool       // version changed
 		retry      bool       // once
 		cold       bool       // true if executed backend.Get
+		hasS3Conds bool       // request has S3 read preconditions
 		latestVer  bool       // QparamLatestVer || 'versioning.*_warm_get'
 		isIOErr    bool       // to count GET error as a "IO error"; see `Trunner._softErrs()`
 		rget       bool       // when reading remote source via backend.GetObjReader, scenarios including: cold-GET, copy, transform, blob
-		txerr      txerrType  // client-side transmit error, if any (see target.getObject)
+		txerr      txerrType  // client-side transmit error (one byte {client-gone, etc.} enum)
 	}
 	_uplock struct {
 		timeout time.Duration
@@ -168,19 +171,30 @@ func (poi *putOI) do(resphdr http.Header, r *http.Request, dpq *dpq) (ecode int,
 	poi.workFQN = poi.lom.GenFQN(fs.WorkCT, fs.WorkfilePut)
 	poi.owt = cmn.OwtPut // default
 
-	oah := poi.lom.ObjAttrs()
-	if poi.cksumToUse, err = oah.FromHeader(r.Header); err != nil {
-		return 0, err
-	}
-	if len(oah.CustomMD) != 0 {
-		if v, ok := oah.GetCustomKey(cos.HdrContentType); ok && cmn.IsDefaultContentType(v) && !poi.lom.Bck().IsRemoteGCP() {
-			oah.DelCustomKey(cos.HdrContentType)
-		}
-	}
-
 	if dpq.sys.owt != "" {
 		poi.owt.FromS(dpq.sys.owt)
 	}
+
+	oah := poi.lom.ObjAttrs()
+	_, custom := r.Header[apc.HdrObjCustomMD]
+	switch {
+	case poi.owt == cmn.OwtCopy:
+		// replace, with or without source custom MD (compare w/ Copy2FQN and lom.CopyAttrs; finalize restores orig_fntl)
+		poi.lom.SetCustomMD(nil)
+	case custom:
+		// merge user-specified custom MD with the existing one, if any
+		poi.lom.OwnCustomMD(true /*rlock*/)
+	}
+	if poi.cksumToUse, err = oah.FromHeader(r.Header); err != nil {
+		return 0, err
+	}
+	if custom {
+		// store non-default only; user-specified default resets the existing type
+		if v, ok := oah.GetCustomKey(cos.HdrContentType); ok {
+			oah.SetContentType(v)
+		}
+	}
+
 	if dpq.sys.uuid != "" {
 		// resolve cluster-wide xact "behind" this PUT (promote via a single target won't show up)
 		xctn, err := xreg.GetXact(dpq.sys.uuid)
@@ -243,9 +257,10 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 		return http.StatusInternalServerError, fmt.Errorf("%s: invalid chunk size %d", lom.Cname(), chunkSize)
 	}
 
+	lom.OwnCustomMD(!poi.locked) // ups.start and ups.complete modify custom MD
 	if uploadID, err = poi.t.ups.start(poi.oreq, lom, poi.skipBackend); err != nil {
 		if uploadID != "" {
-			poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend)
+			poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend, poi.locked)
 		}
 		return http.StatusInternalServerError, err
 	}
@@ -279,7 +294,7 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 		}
 		etag, ec, er := poi.t.ups.putPart(&args)
 		if er != nil {
-			poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend)
+			poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend, poi.locked)
 			return ec, er
 		}
 
@@ -308,7 +323,7 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 	}
 	_, ecode, err = poi.t.ups.complete(&cargs)
 	if err != nil && !cargs.uploadClosed {
-		poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend)
+		poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend, poi.locked)
 	}
 	return ecode, err
 }
@@ -595,6 +610,7 @@ func (poi *putOI) putRemote(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, cmn.NewErrFailedTo(poi.t, "open", poi.workFQN, err)
 	}
+	lom.OwnCustomMD(!poi.locked) // (below) and backend.PutObj() modify custom MD
 	if poi.owt == cmn.OwtPut && !lom.Bck().IsRemoteAIS() {
 		lom.ObjAttrs().DelStdCustom() // backend.PutObj() will set updated values
 	}
@@ -749,17 +765,96 @@ func (goi *getOI) getObject() (ecode int, err error) {
 	return ecode, err
 }
 
+// GET error stats; check transmit errors first: an object that loaded with goi.isIOErr set
+// (e.g., the rebalance double-check) and then failed during response transmission
+// is still a client-side transmit error
+func (goi *getOI) statsErr(err error, ecode int) {
+	t, lom := goi.t, goi.lom
+	switch goi.txerr {
+	case txerrSlowClient:
+		vlabs := map[string]string{stats.VlabBucket: lom.Bck().Cname("")}
+		t.statsT.IncWith(stats.ErrGetSlowClientCount, vlabs)
+		t.statsT.IncWith(stats.ErrGetCount, vlabs)
+		cnt := t.statsT.Get(stats.ErrGetSlowClientCount)
+		cos.SparseWarn(cmn.Rom.V(4, cos.ModAIS), cnt, "(transmit)", lom.Cname(), "err:", goi.slowClient())
+		return
+	case txerrClientGone:
+		if lom.IsFeatureSet(feat.CountClientDisconnectStats) {
+			t.statsT.IncBck(stats.ErrGetCount, lom.Bucket())
+		}
+		return
+	}
+
+	// I/O error by local context (see `goi.isIOErr = true`) or wrapped syscall/errno
+	if goi.isIOErr || cos.IsIOError(err) {
+		vlabs := map[string]string{stats.VlabBucket: lom.Bck().Cname("")}
+		t.statsT.IncWith(stats.ErrGetCount, vlabs)
+		t.statsT.IncWith(stats.IOErrGetCount, vlabs)
+		cnt := t.statsT.Get(stats.IOErrGetCount)
+		cos.SparseWarn(cmn.Rom.V(4, cos.ModAIS), cnt, t, "GET local I/O error:", lom.Cname(), "err:", err)
+		return
+	}
+	if cos.IsNotExist(err, ecode) && !lom.IsFeatureSet(feat.CountObjectNotFoundStats) {
+		return
+	}
+	t.statsT.IncBck(stats.ErrGetCount, lom.Bucket())
+}
+
+// respond with GET error unless benign or severe (already handled)
+func (goi *getOI) writeErr(err error, ecode int) {
+	if err == cmn.ErrGetTxBenign || isErrGetTxSevere(err) {
+		return
+	}
+	// an unsupported request (e.g., version mismatch) leaves cached metadata valid
+	if !cmn.IsErrUnsupp(err) {
+		goi.lom.UncacheDel()
+	}
+
+	// remote backend stopped sending (see ais/backend/rdl.go); includes mid-body cold GET
+	if cmn.IsErrRemoteGetTimeout(err) {
+		ecode = http.StatusGatewayTimeout
+	}
+	if goi.dpq.isS3 {
+		ei := s3.ErrInfo{Err: err, Status: ecode}
+		if ecode == http.StatusNotFound {
+			ei.Code = s3.NoSuchKey
+		}
+		s3.WriteErr(goi.w, goi.req, ei)
+	} else {
+		goi.t.writeErrSilentIf(goi.w, goi.req, err, ecode, !goi.isIOErr /*silent*/)
+	}
+}
+
+// match the current version, or the backend version for a remote bucket
+func versionMatches(bck *meta.Bck, oah cos.OAH, versionID string) bool {
+	if ver := oah.VersionPtr(); ver != nil && *ver == versionID {
+		return true
+	}
+	if bck.IsAIS() {
+		return false
+	}
+	ver, _ := oah.GetCustomKey(cmn.VersionObjMD)
+	return ver != "" && ver == versionID
+}
+
+func errVersionNA(versionID string) error {
+	return cmn.NewErrUnsuppErr(fmt.Errorf("requested object version %q is not available", versionID))
+}
+
 // is under rlock
 func (goi *getOI) get() (ecode int, err error) {
 	var (
+		versionID   = goi.dpq.get(apc.QparamVersionID)
 		uplock      *_uplock
 		cs          fs.CapStatus
+		validators  *s3.Validators
 		doubleCheck bool
 		retried     bool
 		cold        bool
 	)
 do: // retry uplock or ec-recovery, the latter only once
 	goi.verchanged = false
+	validators = nil
 
 	err = goi.lom.Load(true /*cache it*/, true /*locked*/)
 	if err != nil {
@@ -767,6 +862,9 @@ do: // retry uplock or ec-recovery, the latter only once
 		if !cold {
 			goi.isIOErr = true
 			return http.StatusInternalServerError, err
+		}
+		if versionID != "" && !goi.latestVer && goi.lom.Bck().IsRemote() {
+			return http.StatusNotImplemented, errVersionNA(versionID)
 		}
 		if goi.lom.IsFeatureSet(feat.DisableColdGET) && goi.lom.Bck().IsRemote() {
 			return http.StatusNotFound, fmt.Errorf("%w (cold GET disabled)", err)
@@ -811,6 +909,9 @@ do: // retry uplock or ec-recovery, the latter only once
 		// discard stale metadata and restore any shortened name before the backend GET.
 		// cold PUT's RenameFinalize shortens it again for local storage if needed.
 		goi.lom.Reset()
+	case versionID != "":
+		cold = !versionMatches(goi.lom.Bck(), goi.lom, versionID)
+		goi.verchanged = cold
 	case goi.latestVer:
 		// apc.QparamLatestVer or 'versioning.validate_warm_get'
 		res := goi.lom.CheckRemoteMD(true /* rlocked */, false /*synchronize*/, goi.req)
@@ -837,6 +938,10 @@ do: // retry uplock or ec-recovery, the latter only once
 
 	// cold-GET: upgrade rlock => wlock and call t.Backend.GetObjReader
 	if cold {
+		if versionID != "" && (!goi.latestVer || goi.lom.IsFeatureSet(feat.DisableColdGET) ||
+			s3SignedVersionRead(goi.lom, goi.req)) {
+			return http.StatusNotImplemented, errVersionNA(versionID)
+		}
 		bp := goi.t.Backend(goi.lom.Bck())
 		config := cmn.GCO.Get()
 		if cs.IsNil() {
@@ -859,15 +964,18 @@ do: // retry uplock or ec-recovery, the latter only once
 			goto do // repeat
 		}
 
-		if ecode, err = goi.coldGet(bp, config); err != nil || goi.unlocked {
+		if validators, ecode, err = goi.coldGet(bp, config); err != nil || goi.unlocked {
 			return ecode, err
 		}
 	}
 
 	// read locally and stream back
 fin:
+	if versionID != "" && !versionMatches(goi.lom.Bck(), goi.lom, versionID) {
+		return http.StatusNotImplemented, errVersionNA(versionID)
+	}
 	var fqn string
-	fqn, ecode, err = goi.txfini()
+	fqn, ecode, err = goi.txfini(validators)
 	if err == nil {
 		err = goi.expostfacto(fqn)
 	} else if goi.retry {
@@ -927,64 +1035,118 @@ func (goi *getOI) isStreamingColdGet() bool {
 	return true
 }
 
-// enter with the write lock; return with a read lock, or unlocked on error or after streaming
+// enter with the write lock; return with a read lock for local transmission, or unlocked on error or after responding
 // - user GET only (native and S3); jobs (prefetch, copy, ETL) choose their own: blob download or sequential
-func (goi *getOI) coldGet(bp core.Backend, config *cmn.Config) (int, error) {
-	goi.lom.SetAtimeUnix(goi.atime)
-	// zero-out prev. version custom metadata, if any
-	goi.lom.SetCustomMD(nil)
+func (goi *getOI) coldGet(bp core.Backend, config *cmn.Config) (*s3.Validators, int, error) {
+	var (
+		lom       = goi.lom
+		versionID = goi.dpq.get(apc.QparamVersionID)
+	)
+	lom.SetAtimeUnix(goi.atime)
+	// zero-out prev. version and its custom metadata, if any
+	lom.SetCustomMD(nil)
+	lom.SetVersion("")
 
 	// get remote reader (compare w/ t.GetCold)
 	goi.rget = true
 	res, stopFirst := goi.coldReader(bp)
 	if stopFirst != nil {
 		defer stopFirst()
-		if res.Err == nil {
-			goi.cold = true
-			used, code, er := goi.coldRangePut(bp, &res, stopFirst)
-			switch {
-			case !used:
-			case er == nil:
-				return 0, nil
-			case cos.IsErrPreconditionFailed(er):
-				// remote object changed and nothing has been sent: refetch it sequentially
-				nlog.Warningln(goi.lom.Cname(), "changed during parallel cold GET, refetching:", er)
-				res = goi.coldRefetch(bp)
-			case core.RR.Throttle(goi.lom.Bprops(), config, code, er):
-				// ditto, when throttled by the remote backend
-				nlog.Warningln(goi.lom.Cname(), "throttled during parallel cold GET, refetching sequentially:", er)
-				res = goi.coldRefetch(bp)
-			default:
-				goi.lom.Unlock(true)
-				goi.unlocked = true
-				return code, er
+	}
+
+	for {
+		if res.Err != nil {
+			lom.Unlock(true)
+			goi.unlocked = true
+			if !cos.IsNotExist(res.Err, res.ErrCode) {
+				core.RR.Throttle(lom.Bprops(), config, res.ErrCode, res.Err)
+				nlog.Infoln(ftcg, "(read)", lom.Cname(), res.Err, res.ErrCode)
+			}
+			return nil, res.ErrCode, res.Err
+		}
+		goi.cold = true
+		if versionID != "" && !versionMatches(lom.Bck(), lom, versionID) {
+			goi.closeColdReader(res.R, stopFirst)
+			goi.t.rgetstats(bp, lom.Bck().Cname(""), "" /*xkind*/, 0, mono.SinceNano(goi.ltime))
+			return nil, http.StatusNotImplemented, errVersionNA(versionID)
+		}
+		var validators *s3.Validators
+		if goi.hasS3Conds {
+			var handled bool
+			validators, handled = goi.coldReadConds(bp, res.R, stopFirst)
+			if handled {
+				return nil, 0, nil
 			}
 		}
-	}
-	if res.Err != nil {
-		goi.lom.Unlock(true)
-		goi.unlocked = true
-		if !cos.IsNotExist(res.Err, res.ErrCode) {
-			core.RR.Throttle(goi.lom.Bprops(), config, res.ErrCode, res.Err)
-			nlog.Infoln(ftcg, "(read)", goi.lom.Cname(), res.Err, res.ErrCode)
+
+		if stopFirst != nil {
+			used, code, err := goi.coldRangePut(bp, &res, stopFirst)
+			if used {
+				switch {
+				case err == nil:
+					return validators, 0, nil
+				case cos.IsErrPreconditionFailed(err):
+					nlog.Warningln(lom.Cname(), "changed during parallel cold GET, refetching:", err)
+				case core.RR.Throttle(lom.Bprops(), config, code, err):
+					nlog.Warningln(lom.Cname(), "throttled during parallel cold GET, refetching sequentially:", err)
+				default:
+					lom.Unlock(true)
+					goi.unlocked = true
+					return nil, code, err
+				}
+				// no response has been sent; evaluate the sequential GET against its own metadata
+				res, stopFirst = goi.coldRefetch(bp), nil
+				continue
+			}
 		}
-		return res.ErrCode, res.Err
-	}
-	goi.cold = true
 
-	if goi.isStreamingColdGet() {
-		err := goi.coldStream(&res)
-		goi.unlocked = true
-		return 0, err
+		if (!goi.hasS3Conds || validators != nil) && goi.isStreamingColdGet() {
+			err := goi.coldStream(&res, validators)
+			goi.unlocked = true
+			return nil, 0, err
+		}
+
+		// txfini evaluates any conditions that need validators derived after caching
+		code, err := goi.coldPut(&res, config)
+		if err != nil {
+			goi.unlocked = true
+		}
+		return validators, code, err
+	}
+}
+
+// check preconditions against backend metadata before reading the body
+// return:
+// - validators
+// - whether handled (reader closed, write lock released, response sent)
+func (goi *getOI) coldReadConds(bp core.Backend, reader io.ReadCloser, cancel context.CancelFunc) (v *s3.Validators, handled bool) {
+	var (
+		lom           = goi.lom
+		validators    = s3.GetValidators(lom.ObjAttrs())
+		status, ready = s3.EvalColdReadConds(goi.req.Header, validators)
+	)
+	switch {
+	case !ready:
+		return nil, false
+	case status == 0:
+		return &validators, false
 	}
 
-	// regular path
-	code, err := goi.coldPut(&res, config)
-	if err != nil {
-		goi.unlocked = true
-		return code, err
+	goi.closeColdReader(reader, cancel)
+	writeS3ReadCond(goi.w, goi.req, lom, validators, status)
+	// backend GET without payload
+	goi.t.rgetstats(bp, lom.Bck().Cname(""), "" /*xkind*/, 0, mono.SinceNano(goi.ltime))
+	return nil, true
+}
+
+// stop a cold read before consuming the body and release the write lock
+func (goi *getOI) closeColdReader(reader io.ReadCloser, cancel context.CancelFunc) {
+	if cancel != nil {
+		cancel()
 	}
-	return code, nil
+	cmn.CloseRemote(reader, goi.lom, 4, cos.ModAIS)
+	goi.lom.Unlock(true)
+	goi.unlocked = true
 }
 
 // drop the previous attempt's metadata (as in the initial cold GET) and read sequentially
@@ -1211,6 +1373,9 @@ func (goi *getOI) getFromNeighbor(lom *core.LOM, tsi *meta.Snode) bool {
 		return false
 	}
 
+	if _, ok := resp.Header[apc.HdrObjCustomMD]; ok {
+		lom.OwnCustomMD(false) // RemoveMain keeps the cache entry
+	}
 	oah := lom.ObjAttrs()
 	cksumToUse, err := oah.FromHeader(resp.Header)
 	if err != nil { // unlikely
@@ -1245,13 +1410,26 @@ func (goi *getOI) getFromNeighbor(lom *core.LOM, tsi *meta.Snode) bool {
 	return false
 }
 
-func (goi *getOI) txfini() (fqn string, ecode int, err error) {
+func (goi *getOI) txfini(validators *s3.Validators) (fqn string, ecode int, err error) {
 	var (
 		lmfh cos.LomReader
 		hrng *htrange
 		dpq  = goi.dpq
 		lom  = goi.lom
 	)
+	// S3 preconditions: before range, and before opening
+	if goi.hasS3Conds {
+		if validators == nil {
+			v := s3.GetValidators(lom)
+			if s3ReadConds(goi.w, goi.req, lom, v) {
+				return lom.FQN, 0, nil
+			}
+			validators = &v
+		} else {
+			validators.FillMissing(lom)
+		}
+	}
+
 	// open
 	if cmn.Rom.Features().IsSet(feat.LoadBalanceGET) && !goi.cold && !dpq.isGFN && !lom.IsChunked() {
 		// [feat] best-effort GET load balancing across mirrored copies
@@ -1290,11 +1468,11 @@ func (goi *getOI) txfini() (fqn string, ecode int, err error) {
 		if hrng, ecode, err = goi.rngToHeader(whdr, rsize); err != nil {
 			break
 		}
-		err = goi._txrng(fqn, lmfh, whdr, hrng)
+		err = goi._txrng(fqn, lmfh, whdr, hrng, validators)
 	case dpq.isArch():
 		err = goi._txarch(fqn, lmfh, whdr)
 	default:
-		err = goi._txreg(fqn, lmfh, whdr)
+		err = goi._txreg(fqn, lmfh, whdr, validators)
 	}
 
 	cos.Close(lmfh)
@@ -1305,7 +1483,7 @@ const (
 	checksumRangeSizeThreshold = 4 * cos.MiB // see goi._txrng
 )
 
-func (goi *getOI) _txrng(fqn string, lmfh cos.LomReader, whdr http.Header, hrng *htrange) (err error) {
+func (goi *getOI) _txrng(fqn string, lmfh cos.LomReader, whdr http.Header, hrng *htrange, v *s3.Validators) (err error) {
 	var (
 		r     io.Reader
 		sgl   *memsys.SGL
@@ -1332,7 +1510,7 @@ func (goi *getOI) _txrng(fqn string, lmfh cos.LomReader, whdr http.Header, hrng 
 			}
 			return err
 		}
-		goi.setwhdr(whdr, cksum, size)
+		goi.setwhdr(whdr, cksum, size, v)
 		goi.w.WriteHeader(http.StatusPartialContent)
 
 		// note: must be LimitedReader (not SectionReader)
@@ -1350,7 +1528,7 @@ func (goi *getOI) _txrng(fqn string, lmfh cos.LomReader, whdr http.Header, hrng 
 			return err
 		}
 	}
-	goi.setwhdr(whdr, cksum, size)
+	goi.setwhdr(whdr, cksum, size, v)
 	goi.w.WriteHeader(http.StatusPartialContent)
 
 	buf, slab := goi.t.gmm.AllocSize(_txsize(size))
@@ -1437,8 +1615,8 @@ func _txsize(size int64) int64 {
 
 // GET response header: warm, cold (both regular and streaming), and range reads
 // (cksum: range checksum, or nil for the object's own)
-func (goi *getOI) setwhdr(whdr http.Header, cksum *cos.Cksum, size int64) {
-	rsphdr := rsphdr{hdr: whdr, lom: goi.lom, cksum: cksum, size: size, s3: goi.dpq.isS3, ctype: true}
+func (goi *getOI) setwhdr(whdr http.Header, cksum *cos.Cksum, size int64, v *s3.Validators) {
+	rsphdr := rsphdr{hdr: whdr, lom: goi.lom, cksum: cksum, size: size, s3: goi.dpq.isS3, ctype: true, v: v}
 	rsphdr.set()
 
 	// when applicable, retire the kTLS-armed connection _after_ this response
@@ -1446,11 +1624,11 @@ func (goi *getOI) setwhdr(whdr http.Header, cksum *cos.Cksum, size int64) {
 }
 
 // in particular, setup reader and writer and set headers
-func (goi *getOI) _txreg(fqn string, lmfh cos.LomReader, whdr http.Header) (err error) {
+func (goi *getOI) _txreg(fqn string, lmfh cos.LomReader, whdr http.Header, v *s3.Validators) (err error) {
 	// set response header
 	size := goi.lom.Lsize()
 	sendfile := goi.canSendfile(lmfh, size)
-	goi.setwhdr(whdr, goi.lom.Checksum(), size)
+	goi.setwhdr(whdr, goi.lom.Checksum(), size, v)
 
 	// stalled client vs. (rlock, open file, goroutine)
 	// TODO: range, arch, cold-stream
@@ -2236,7 +2414,7 @@ func (coi *coi) _reader(t *target, dm *bundle.DM, lom, dst *core.LOM, args *core
 	if poi.owt == cmn.OwtCopy {
 		// preserve src metadata when copying (vs. transforming)
 		dst.CopyVersion(lom)
-		dst.SetCustomMD(lom.GetCustomMD())
+		dst.SetCustomMD(maps.Clone(lom.GetCustomMD())) // (source is rlocked via GetROC)
 	}
 
 	ecode, err := poi.putObject()
@@ -2301,7 +2479,7 @@ func (coi *coi) _chunk(t *target, lom, dst *core.LOM, dstChunkSize int64) (res x
 		return xs.CoiRes{Ecode: resp.Ecode, Err: resp.Err}
 	}
 	// preserve source version and custom metadata - same as Copy2FQN in _regular
-	// (CopyAttrs copies key by key - dst must not alias the source's CustomMD map;
+	// (CopyAttrs replaces custom MD key by key - dst must not alias the source's map;
 	// size and atime get overwritten upon completion)
 	dst.CopyAttrs(lom, true /*skip checksum: computed upon completion*/)
 

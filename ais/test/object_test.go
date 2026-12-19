@@ -248,7 +248,17 @@ func TestRemoteBucketObject(t *testing.T) {
 					tassert.CheckFatal(t, err)
 				}
 
-				_, err = api.GetObjectWithValidation(baseParams, bck, object, nil)
+				var (
+					out  api.ObjAttrs
+					body bytes.Buffer
+				)
+				out, err = api.GetObjectWithValidation(baseParams, bck, object, &api.GetArgs{Writer: &body})
+				if test.exists && err == nil {
+					attrs := out.Attrs()
+					t.Run("versionId", func(t *testing.T) {
+						testRemoteObjectVersionID(t, baseParams, bck, object, attrs.Version(), body.Bytes())
+					})
+				}
 			default:
 				t.Fail()
 			}
@@ -263,6 +273,116 @@ func TestRemoteBucketObject(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testRemoteObjectVersionID(t *testing.T, bp api.BaseParams, bck cmn.Bck, objName, oldVersion string, oldBody []byte) {
+	t.Helper()
+	if oldVersion == "" {
+		t.Skip("backend did not return an object version")
+	}
+	get := func(version string, latest bool) (api.ObjAttrs, []byte, error) {
+		var body bytes.Buffer
+		query := url.Values{apc.QparamVersionID: {version}}
+		if latest {
+			query.Set(apc.QparamLatestVer, "true")
+		}
+		out, err := api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &body, Query: query})
+		return out, body.Bytes(), err
+	}
+	checkMatch := func(t *testing.T, version string, latest bool, want []byte) {
+		t.Helper()
+		out, got, err := get(version, latest)
+		tassert.CheckFatal(t, err)
+		attrs := out.Attrs()
+		tassert.Fatalf(t, attrs.Version() == version, "got version %q, want %q", attrs.Version(), version)
+		tassert.Fatalf(t, bytes.Equal(got, want), "wrong payload for version %q", version)
+	}
+	checkHead := func(t *testing.T, version string, latest, present bool, status int) {
+		t.Helper()
+		args := api.HeadArgs{VersionID: version, LatestVer: latest, Silent: true}
+		op, err := api.HeadObjectV2(bp, bck, objName, apc.GetPropsVersion, args)
+		tassert.Fatalf(t, api.HTTPStatus(err) == status, "HEAD version %q (latest %t): got %v, want %d",
+			version, latest, err, status)
+		if status == http.StatusOK {
+			tassert.Fatalf(t, op.Version() == version, "HEAD: got version %q, want %q", op.Version(), version)
+			tassert.Fatalf(t, op.Present == present, "HEAD: got present %t, want %t", op.Present, present)
+		}
+	}
+	props, err := api.HeadBucket(bp, bck, true /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+	bck.Props = props
+	smap := tools.GetClusterMap(t, bp.URL)
+	smap.InitDigests()
+	owner, err := smap.HrwObjName2T(meta.CloneBck(&bck), objName)
+	tassert.CheckFatal(t, err)
+	before, err := api.GetDaemonStats(bp, owner)
+	tassert.CheckFatal(t, err)
+
+	checkMatch(t, oldVersion, false, oldBody)
+	checkHead(t, oldVersion, false, true, http.StatusOK)
+
+	after, err := api.GetDaemonStats(bp, owner)
+	tassert.CheckFatal(t, err)
+	remote := bck.RemoteBck()
+	prefix := remote.Provider
+	if remote.IsRemoteAIS() {
+		prefix = apc.RemAIS
+	}
+	for _, op := range []string{stats.GetCount, stats.HeadCount} {
+		metric := prefix + "." + op
+		delta := tools.GetNamedStatsVal(after, metric) - tools.GetNamedStatsVal(before, metric)
+		tassert.Errorf(t, delta == 0, "warm version match: %s changed by %d on %s", metric, delta, owner.ID())
+	}
+
+	// overwrite the cached and remote copies so the first version is no longer available
+	newBody := []byte("replacement for versionId")
+	put, err := api.PutObject(&api.PutArgs{
+		BaseParams: bp, Bck: bck, ObjName: objName, Reader: readers.NewBytes(newBody), Size: uint64(len(newBody)),
+	})
+	tassert.CheckFatal(t, err)
+	attrs := put.Attrs()
+	newVersion := attrs.Version()
+	tassert.Fatalf(t, newVersion != "" && newVersion != oldVersion, "overwrite did not change version %q", oldVersion)
+
+	_, _, err = get(oldVersion, false)
+	tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotImplemented, "warm GET of old version: %v", err)
+	checkMatch(t, newVersion, false, newBody)
+	checkHead(t, oldVersion, false, false, http.StatusNotImplemented)
+	checkHead(t, newVersion, false, true, http.StatusOK)
+
+	t.Run("cold", func(t *testing.T) {
+		if props.Features.IsSet(feat.DisableColdGET) {
+			t.Skip("cold GET disabled on the test bucket")
+		}
+		tassert.CheckFatal(t, api.EvictObject(bp, bck, objName))
+
+		checkHead(t, oldVersion, true, false, http.StatusNotImplemented)
+		checkHead(t, newVersion, true, false, http.StatusOK)
+		_, _, err = get(oldVersion, true)
+		tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotImplemented, "cold GET of old version: %v", err)
+		_, err = api.HeadObjectV2(bp, bck, objName, apc.GetPropsName, api.HeadArgs{FltPresence: apc.FltPresentNoProps, Silent: true})
+		tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotFound, "HEAD or rejected cold GET populated the cache: %v", err)
+		checkMatch(t, newVersion, true, newBody)
+	})
+}
+
+func TestVersionIDDelayedMetadata(t *testing.T) {
+	const obj = "object"
+	bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+	tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+		Versioning:  &cmn.VersionConfToSet{Enabled: apc.Ptr(true)},
+		WritePolicy: &cmn.WritePolicyConfToSet{MD: apc.Ptr(apc.WriteDelayed)},
+	}, true /*cleanup*/)
+	data := []byte("delayed metadata")
+	tools.PutObject(t, bck, obj, readers.NewBytes(data), uint64(len(data)))
+
+	_, err := api.GetObject(baseParams, bck, obj, &api.GetArgs{Query: url.Values{apc.QparamVersionID: {"unavailable"}}})
+	tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotImplemented, "expected 501, got %v", err)
+
+	var got bytes.Buffer
+	_, err = api.GetObject(baseParams, bck, obj, &api.GetArgs{Writer: &got})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, bytes.Equal(got.Bytes(), data), "unexpected payload %q", got.Bytes())
 }
 
 func TestAppendObject(t *testing.T) {
@@ -2002,59 +2122,39 @@ func testEvictRemoteBucket(t *testing.T, bck cmn.Bck, keepMD bool) {
 
 func testEvictMultiObject(t *testing.T) {
 	var (
-		bck = cliBck
-		m   = ioContext{
-			t:        t,
-			bck:      bck,
-			num:      0, // Manual object creation
-			fileSize: cos.KiB,
-		}
+		bck        = cliBck
+		prefix     = "evict-multi/" + trand.String(12) + "/"
 		proxyURL   = tools.RandomProxyURL(t)
 		baseParams = tools.BaseAPIParams(proxyURL)
 	)
 
 	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: bck})
-	m.initAndSaveState(true /*cleanup*/)
+	m := ioContext{t: t, bck: bck, prefix: prefix}
+	t.Cleanup(func() { m.del(-1, 0) })
 
-	t.Cleanup(func() {
-		m.del()
-	})
-
-	// Different eviction scenarios
-	testObjects := map[string][]byte{
-		"obj1.txt":             []byte("obj1 content"),
-		"obj2.txt":             []byte("obj2 content"),
-		"test_prefix_1.txt":    []byte("prefix content 1"),
-		"test_prefix_2.txt":    []byte("prefix content 2"),
-		"single_obj.txt":       []byte("single content"),
-		"template_001.txt":     []byte("template content 1"),
-		"template_002.txt":     []byte("template content 2"),
-		"keepmd_test.txt":      []byte("keepmd content"),
-		"nonrec/file.txt":      []byte("nonrecursive content"),
-		"nonrec/deep/file.txt": []byte("deeper content"),
-		"nested/deep/file.txt": []byte("nested content"),
+	names := []string{
+		"obj1.txt", "obj2.txt", "test_prefix_1.txt", "test_prefix_2.txt", "single_obj.txt",
+		"template_001.txt", "template_002.txt", "keepmd_test.txt", "nonrec/file.txt",
+		"nonrec/deep/file.txt", "nested/deep/file.txt",
 	}
-
-	// PUT all test objects
-	for objName, content := range testObjects {
-		putArgs := api.PutArgs{
+	for _, name := range names {
+		_, err := api.PutObject(&api.PutArgs{
 			BaseParams: baseParams,
 			Bck:        bck,
-			ObjName:    objName,
-			Reader:     readers.NewBytes(content),
-		}
-		_, err := api.PutObject(&putArgs)
+			ObjName:    prefix + name,
+			Reader:     readers.NewBytes([]byte(name)),
+		})
 		tassert.CheckFatal(t, err)
 	}
 
-	for objName := range testObjects {
-		exists := tools.CheckObjIsPresent(proxyURL, bck, objName)
+	for _, objName := range names {
+		exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+objName)
 		tassert.Fatalf(t, exists, "object should be cached: %s", objName)
 	}
 
 	// Evict specific objects using list
 	tlog.Logln("Testing evict with object list...")
-	evdListMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: []string{"obj1.txt", "obj2.txt"}}}
+	evdListMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: []string{prefix + "obj1.txt", prefix + "obj2.txt"}}}
 	evictListID, err := api.EvictMultiObj(baseParams, bck, evdListMsg)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
@@ -2063,13 +2163,13 @@ func testEvictMultiObject(t *testing.T) {
 	tassert.CheckFatal(t, err)
 
 	for _, objName := range []string{"obj1.txt", "obj2.txt"} {
-		exists := tools.CheckObjIsPresent(proxyURL, bck, objName)
+		exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+objName)
 		tassert.Errorf(t, !exists, "object should be evicted: %s", objName)
 	}
 
 	// Evict with prefix (template without ranges)
 	tlog.Logln("Testing evict with prefix...")
-	evdPrefixMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: "test_prefix_"}}
+	evdPrefixMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: prefix + "test_prefix_"}}
 	evictPrefixID, err := api.EvictMultiObj(baseParams, bck, evdPrefixMsg)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
@@ -2078,13 +2178,13 @@ func testEvictMultiObject(t *testing.T) {
 	tassert.CheckFatal(t, err)
 
 	for _, objName := range []string{"test_prefix_1.txt", "test_prefix_2.txt"} {
-		exists := tools.CheckObjIsPresent(proxyURL, bck, objName)
+		exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+objName)
 		tassert.Errorf(t, !exists, "object should be evicted: %s", objName)
 	}
 
 	// Single object eviction with --keep-md (equivalent)
 	tlog.Logln("Testing single object evict...")
-	evdSingleMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: []string{"keepmd_test.txt"}}}
+	evdSingleMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: []string{prefix + "keepmd_test.txt"}}}
 	evictSingleID, err := api.EvictMultiObj(baseParams, bck, evdSingleMsg)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
@@ -2092,12 +2192,12 @@ func testEvictMultiObject(t *testing.T) {
 	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
-	exists := tools.CheckObjIsPresent(proxyURL, bck, "keepmd_test.txt")
+	exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+"keepmd_test.txt")
 	tassert.Errorf(t, !exists, "object should be evicted: keepmd_test.txt")
 
 	// Template-based eviction with brace expansion
 	tlog.Logln("Testing evict with template...")
-	evdTemplateMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: "template_{001..002}.txt"}}
+	evdTemplateMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: prefix + "template_{001..002}.txt"}}
 	evictTemplateID, err := api.EvictMultiObj(baseParams, bck, evdTemplateMsg)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
@@ -2106,14 +2206,14 @@ func testEvictMultiObject(t *testing.T) {
 	tassert.CheckFatal(t, err)
 
 	for _, objName := range []string{"template_001.txt", "template_002.txt"} {
-		exists := tools.CheckObjIsPresent(proxyURL, bck, objName)
+		exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+objName)
 		tassert.Errorf(t, !exists, "object should be evicted: %s", objName)
 	}
 
 	// Non-recursive prefix eviction
 	tlog.Logln("Testing non-recursive evict...")
 	evdNonRecMsg := &apc.EvdMsg{
-		ListRange: apc.ListRange{Template: "nonrec/"},
+		ListRange: apc.ListRange{Template: prefix + "nonrec/"},
 		NonRecurs: true,
 	}
 	evictNonRecID, err := api.EvictMultiObj(baseParams, bck, evdNonRecMsg)
@@ -2123,14 +2223,14 @@ func testEvictMultiObject(t *testing.T) {
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
 
-	exists = tools.CheckObjIsPresent(proxyURL, bck, "nonrec/file.txt")
+	exists = tools.CheckObjIsPresent(proxyURL, bck, prefix+"nonrec/file.txt")
 	tassert.Errorf(t, !exists, "direct file should be evicted: nonrec/file.txt")
-	exists = tools.CheckObjIsPresent(proxyURL, bck, "nonrec/deep/file.txt")
+	exists = tools.CheckObjIsPresent(proxyURL, bck, prefix+"nonrec/deep/file.txt")
 	tassert.Fatalf(t, exists, "deeper file should remain cached: nonrec/deep/file.txt")
 
 	// Recursive prefix eviction (default behavior)
 	tlog.Logln("Testing recursive evict...")
-	evdRecMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: "nested/"}}
+	evdRecMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: prefix + "nested/"}}
 	evictRecID, err := api.EvictMultiObj(baseParams, bck, evdRecMsg)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
@@ -2138,13 +2238,13 @@ func testEvictMultiObject(t *testing.T) {
 	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
-	exists = tools.CheckObjIsPresent(proxyURL, bck, "nested/deep/file.txt")
+	exists = tools.CheckObjIsPresent(proxyURL, bck, prefix+"nested/deep/file.txt")
 	tassert.Errorf(t, !exists, "nested object should be evicted: nested/deep/file.txt")
 
 	// Verify remaining objects still exist
 	remainingObjects := []string{"single_obj.txt", "nonrec/deep/file.txt"}
 	for _, objName := range remainingObjects {
-		exists := tools.CheckObjIsPresent(proxyURL, bck, objName)
+		exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+objName)
 		tassert.Fatalf(t, exists, "object should still be cached: %s", objName)
 	}
 
@@ -2572,24 +2672,19 @@ func resetBucketProps(t *testing.T, proxyURL string, bck cmn.Bck) {
 
 func TestPutObjectWithChecksum(t *testing.T) {
 	var (
-		proxyURL     = tools.RandomProxyURL(t)
-		baseParams   = tools.BaseAPIParams(proxyURL)
-		bck          = cliBck
-		basefileName = "mytestobj.txt"
-		objData      = []byte("I am object data")
-		badCksumVal  = "badchecksum"
+		proxyURL    = tools.RandomProxyURL(t)
+		baseParams  = tools.BaseAPIParams(proxyURL)
+		bck         = cliBck
+		prefix      = "put-checksum/" + trand.String(12) + "/"
+		objData     = []byte("I am object data")
+		badCksumVal = "badchecksum"
 	)
 
 	if bck.IsAIS() {
 		tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
 	} else {
-		t.Cleanup(func() {
-			m := ioContext{
-				t:   t,
-				bck: bck,
-			}
-			m.del(-1 /*delete all*/, 0 /* lsmsg.Flags */)
-		})
+		m := ioContext{t: t, bck: bck, prefix: prefix}
+		t.Cleanup(func() { m.del(-1, 0) })
 	}
 
 	bprops, err := api.HeadBucket(baseParams, bck, false /* don't add */)
@@ -2621,7 +2716,7 @@ func TestPutObjectWithChecksum(t *testing.T) {
 		if cksumType == cos.ChecksumNone {
 			continue
 		}
-		fileName := basefileName + cksumType
+		fileName := prefix + cksumType
 		cksumValue := cos.ChecksumB2S(objData, cksumType)
 
 		putArgs.Cksum = cos.NewCksum(cksumType, badCksumVal)
@@ -2725,7 +2820,7 @@ func TestMultipartUploadObjectBinding(t *testing.T) {
 			tassert.Fatalf(t, herr != nil && herr.Status == test.wantStatus,
 				"expected HTTP %d for upload bound to %s/%s, got: %v", test.wantStatus, srcBck.Name, srcObj, err)
 
-			_, err = api.HeadObject(baseParams, test.requestBck, requestObj, api.HeadArgs{})
+			_, err = api.HeadObjectV2(baseParams, test.requestBck, requestObj, "", api.HeadArgs{})
 			expectStatus(t, err, http.StatusNotFound)
 
 			err = api.CompleteMultipartUpload(&api.CompleteMptArgs{
@@ -3350,12 +3445,6 @@ func TestMultipartUploadAndCopyBucket(t *testing.T) {
 }
 
 func TestOperationsWithRanges(t *testing.T) {
-	const (
-		objCnt  = 50 // NOTE: must by a multiple of 10
-		objSize = cos.KiB
-	)
-	proxyURL := tools.RandomProxyURL(t)
-
 	runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
 		for _, evict := range []bool{false, true} {
 			t.Run(fmt.Sprintf("evict=%t", evict), func(t *testing.T) {
@@ -3363,126 +3452,53 @@ func TestOperationsWithRanges(t *testing.T) {
 					t.Skip("operation `evict` is not applicable to AIS buckets")
 				}
 
-				var (
-					objList   = make([]string, 0, objCnt)
-					cksumType = bck.Props.Cksum.Type
-				)
+				prefix := "ranges/" + trand.String(12) + "/"
+				m := ioContext{
+					t: t, bck: bck.Clone(), num: 25, fileSize: cos.KiB,
+					fixedSize: true, ordered: true, skipRemoteEvict: true, chunksConf: &ioCtxChunksConf{},
+				}
+				m.init(false /*cleanup*/)
+				// include evicted objects in cleanup, scoped to this subtest
+				t.Cleanup(func() {
+					m.prefix = prefix
+					m.del(-1 /*all under prefix*/, 0 /*list remote*/)
+				})
+				for _, group := range []string{"a/", "b/"} {
+					m.prefix = prefix + group
+					m.puts()
+				}
 
-				for i := range objCnt / 2 {
-					objList = append(objList,
-						fmt.Sprintf("test/a-%04d", i),
-						fmt.Sprintf("test/b-%04d", i),
-					)
+				bp := tools.BaseAPIParams(m.proxyURL)
+				op, kind := api.DeleteMultiObj, apc.ActDeleteObjects
+				lsmsg := &apc.LsoMsg{Prefix: prefix, Props: apc.GetPropsName}
+				if evict {
+					op, kind = api.EvictMultiObj, apc.ActEvictObjects
+					lsmsg.Flags = apc.LsCached
 				}
-				for _, objName := range objList {
-					r, _ := readers.New(&readers.Arg{Type: readers.Rand, Size: objSize, CksumType: cksumType})
-					_, err := api.PutObject(&api.PutArgs{
-						BaseParams: baseParams,
-						Bck:        bck.Clone(),
-						ObjName:    objName,
-						Reader:     r,
-						Size:       objSize,
-					})
-					tassert.CheckFatal(t, err)
-				}
+				timeout := cos.Ternary(bck.IsRemote(), 40*time.Second, 10*time.Second)
 
 				tests := []struct {
-					// Title to print out while testing.
-					name string
-					// A range of objects.
-					rangeStr string
-					// Total number of objects expected to be deleted/evicted.
-					delta int
+					template string
+					removed  int
 				}{
-					{
-						"Trying to delete/evict objects with invalid prefix",
-						"file/a-{0..10}",
-						0,
-					},
-					{
-						"Trying to delete/evict objects out of range",
-						"test/a-" + fmt.Sprintf("{%d..%d}", objCnt+10, objCnt+110),
-						0,
-					},
-					{
-						fmt.Sprintf("Deleting/Evicting %d objects with prefix 'a-'", objCnt/10),
-						"test/a-" + fmt.Sprintf("{%04d..%04d}", (objCnt-objCnt/5)/2, objCnt/2),
-						objCnt / 10,
-					},
-					{
-						fmt.Sprintf("Deleting/Evicting %d objects (short range)", objCnt/5),
-						"test/b-" + fmt.Sprintf("{%04d..%04d}", 1, objCnt/5),
-						objCnt / 5,
-					},
-					{
-						"Deleting/Evicting objects with empty range",
-						"test/b-",
-						objCnt/2 - objCnt/5,
-					},
+					{"missing/a/{0..10}", 0}, // missing prefix
+					{"a/{60..160}", 0},       // beyond the last object
+					{"a/{20..25}", 5},        // includes a missing endpoint
+					{"b/{1..10}", 10},
+					{"b/", 15}, // prefix only
 				}
-
-				var (
-					totalFiles  = objCnt
-					baseParams  = tools.BaseAPIParams(proxyURL)
-					waitTimeout = 10 * time.Second
-					b           = bck.Clone()
-				)
-
-				if bck.IsRemote() {
-					waitTimeout = 40 * time.Second
-				}
-
-				for idx, test := range tests {
-					tlog.Logfln("%d. %s; range: [%s]", idx+1, test.name, test.rangeStr)
-
-					var (
-						err    error
-						xid    string
-						kind   string
-						lsmsg  = &apc.LsoMsg{Prefix: "test/"}
-						evdMsg = &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: nil, Template: test.rangeStr}}
-					)
-					if evict {
-						xid, err = api.EvictMultiObj(baseParams, b, evdMsg)
-						lsmsg.Flags = apc.LsCached
-						kind = apc.ActEvictObjects
-					} else {
-						xid, err = api.DeleteMultiObj(baseParams, b, evdMsg)
-						kind = apc.ActDeleteObjects
-					}
-					if err != nil {
-						t.Error(err)
-						continue
-					}
-
-					time.Sleep(time.Second)
-					args := xact.ArgsMsg{ID: xid, Kind: kind, Timeout: waitTimeout}
-					err = api.WaitForXaction(baseParams, &args)
+				remaining := 2 * m.num
+				for _, test := range tests {
+					msg := &apc.EvdMsg{ListRange: apc.ListRange{Template: prefix + test.template}}
+					xid, err := op(bp, m.bck, msg)
 					tassert.CheckFatal(t, err)
+					tassert.CheckFatal(t, api.WaitForXaction(bp, &xact.ArgsMsg{ID: xid, Kind: kind, Timeout: timeout}))
 
-					totalFiles -= test.delta
-					objList, err := api.ListObjects(baseParams, b, lsmsg, api.ListArgs{})
-					if err != nil {
-						t.Error(err)
-						continue
-					}
-					if len(objList.Entries) != totalFiles {
-						t.Errorf("Incorrect number of remaining objects: %d, should be %d",
-							len(objList.Entries), totalFiles)
-						continue
-					}
-
-					tlog.Logfln("  %d objects have been deleted/evicted", test.delta)
-				}
-
-				msg := &apc.LsoMsg{Prefix: "test/"}
-				lst, err := api.ListObjects(baseParams, b, msg, api.ListArgs{})
-				tassert.CheckFatal(t, err)
-
-				tlog.Logfln("Cleaning up remaining objects...")
-				for _, obj := range lst.Entries {
-					err := tools.Del(proxyURL, b, obj.Name, nil, nil, true /*silent*/)
-					tassert.CheckError(t, err)
+					remaining -= test.removed
+					lst, err := api.ListObjects(bp, m.bck, lsmsg, api.ListArgs{})
+					tassert.CheckFatal(t, err)
+					tassert.Fatalf(t, len(lst.Entries) == remaining, "%s %q: have %d objects, want %d",
+						kind, msg.Template, len(lst.Entries), remaining)
 				}
 			})
 		}

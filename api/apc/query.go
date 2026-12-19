@@ -5,6 +5,12 @@
  */
 package apc
 
+import (
+	"fmt"
+
+	"github.com/NVIDIA/aistore/cmn/cos"
+)
+
 //
 // NOTE: when adding new (or changing existing) query parameters, see ais/dpq.go comment on _categories_.
 //
@@ -14,6 +20,8 @@ const (
 	QparamWhat = "what" // "smap" | "bmd" | "config" | "stats" | "xaction" ... (enum below)
 
 	QparamProps = "props" // e.g. "checksum, size"|"atime, size"|"cached"|"bucket, size"| ...
+
+	QparamHeadProps = QparamProps // Comma-separated object properties (e.g. name,size or checksum,version). An empty value selects name and size.
 
 	QparamTransient = "transient" // transient - in-memory only
 
@@ -155,7 +163,22 @@ const (
 	QparamMptUploads  = "uploads"    // Start multipart upload
 	QparamMptUploadID = "uploadId"   // Complete, abort, or list parts of specific multipart upload
 	QparamMptPartNo   = "partNumber" // Part number for multipart upload
+
+	// GET and HEAD: requested object version - exact match only (no multi-versioning)
+	QparamVersionID = "versionId"
 )
+
+// validate a decoded versionId or uploadId; both are opaque
+func ValidateOpaqueID(key, id string) error {
+	const maxLen = cos.KiB
+	switch {
+	case id == "":
+		return fmt.Errorf("empty %s", key)
+	case len(id) > maxLen:
+		return fmt.Errorf("%s is too long (%d > %d bytes)", key, len(id), maxLen)
+	}
+	return nil
+}
 
 // QparamFltPresence enum.
 //

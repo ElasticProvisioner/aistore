@@ -109,10 +109,11 @@ type (
 type (
 	// optional
 	HeadArgs struct {
-		FltPresence   int  // `apc.QparamFltPresence`  - in-cluster vs remote; for enumerated values, see api/apc/query
-		Silent        bool // `apc.QparamSilent`       - when true, do not log (not-found) error
-		LatestVer     bool // `apc.QparamLatestVer`    - check (with remote backend) whether in-cluster version is the latest
-		ValidateCksum bool // `apc.QparamValidateCksum`- validate (ie., recompute and check) in-cluster object's checksums
+		VersionID     string // `apc.QparamVersionID`    - exact version only (no multi-versioning); see docs/s3compat
+		FltPresence   int    // `apc.QparamFltPresence`  - in-cluster vs remote; for enumerated values, see api/apc/query
+		Silent        bool   // `apc.QparamSilent`       - when true, do not log (not-found) error
+		LatestVer     bool   // `apc.QparamLatestVer`    - check (with remote backend) whether in-cluster version is the latest
+		ValidateCksum bool   // `apc.QparamValidateCksum`- validate (ie., recompute and check) in-cluster object's checksums
 	}
 )
 
@@ -489,71 +490,6 @@ func TransformObject(bp BaseParams, args *TransformArgs) error {
 	return copyOrTransformObject(bp, &args.CopyArgs, &args.ETL)
 }
 
-// HeadObject returns legacy object properties; it can also establish in-cluster presence.
-// - fltPresence:  as per QparamFltPresence enum (for values and comments, see api/apc/query.go)
-// - silent==true: not to log (not-found) error
-//
-// Deprecated: Use HeadObjectV2. HeadObject sends a native HEAD request without
-// `props`, which selects the legacy v1 server response.
-func HeadObject(bp BaseParams, bck cmn.Bck, objName string, args HeadArgs) (op *cmn.ObjectProps, err error) {
-	q := qalloc()
-	bck.SetQuery(q)
-	q.Set(apc.QparamFltPresence, strconv.Itoa(args.FltPresence))
-	if args.Silent {
-		q.Set(apc.QparamSilent, "true")
-	}
-	if args.LatestVer {
-		q.Set(apc.QparamLatestVer, "true")
-	}
-	if args.ValidateCksum {
-		q.Set(apc.QparamValidateCksum, "true")
-	}
-
-	reqParams := AllocRp()
-	bp.Method = http.MethodHead
-	{
-		reqParams.BaseParams = bp
-		reqParams.Path = apc.URLPathObjects.Join(bck.Name, objName)
-		reqParams.Query = q
-	}
-	op, err = headobj(reqParams, args.FltPresence == apc.FltPresentNoProps)
-
-	FreeRp(reqParams)
-	qfree(q)
-	return op, err
-}
-
-func headobj(reqParams *ReqParams, noprops bool) (*cmn.ObjectProps, error) {
-	hdr, _, err := reqParams.doReqHdr()
-	if err != nil {
-		return nil, err
-	}
-	if noprops {
-		return nil, err
-	}
-
-	// first, cnm.ObjAttrs (compare with `t.objHead`)
-	op := &cmn.ObjectProps{}
-	op.Cksum, err = op.ObjAttrs.FromHeader(hdr)
-	if err != nil {
-		debug.AssertNoErr(err)
-		return nil, err
-	}
-
-	// second, all the rest
-	err = cmn.IterFields(op, func(tag string, field cmn.IterField) (error, bool) {
-		name := apc.PropToHeader(tag) // internal (json) obj prop => canonical http header
-		v, ok := hdr[name]
-		if !ok {
-			return nil, false // skip missing
-		}
-		// single-value
-		return field.SetValue(v[0], true /*force*/), false
-	}, cmn.IterOpts{OnlyRead: false})
-
-	return op, err
-}
-
 // HeadObjectV2 performs HEAD request with selective property retrieval.
 //
 // Returns ObjectPropsV2 with only the requested properties populated (via `props` parameter).
@@ -576,6 +512,9 @@ func HeadObjectV2(bp BaseParams, bck cmn.Bck, objName, props string, args HeadAr
 	if args.ValidateCksum {
 		q.Set(apc.QparamValidateCksum, "true")
 	}
+	if args.VersionID != "" {
+		q.Set(apc.QparamVersionID, args.VersionID)
+	}
 
 	if props == "" {
 		props = apc.GetPropsNameSize // default
@@ -590,6 +529,9 @@ func HeadObjectV2(bp BaseParams, bck cmn.Bck, objName, props string, args HeadAr
 		reqParams.Query = q
 	}
 	op, err = headobjV2(reqParams, args.FltPresence == apc.FltPresentNoProps, props)
+	if op != nil {
+		op.Bck, op.Name = bck, objName
+	}
 
 	FreeRp(reqParams)
 	qfree(q)

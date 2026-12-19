@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -20,7 +19,6 @@ import (
 	"time"
 
 	"github.com/NVIDIA/aistore/ais/backend"
-	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/archive"
@@ -853,6 +851,11 @@ func (t *target) _verifyUnsigned(r *http.Request, dpq *dpq, net reqNet) (ecode i
 		case http.MethodPut, http.MethodDelete, http.MethodPost, http.MethodPatch:
 			err = fmt.Errorf("%s: %s(obj) is expected to be redirected", t.si, r.Method)
 			return http.StatusBadRequest, err
+		case http.MethodHead:
+			// same as gateway (see p.httpobjhead)
+			if !dpq.isS3 && !dpq.has(apc.QparamHeadProps) {
+				return http.StatusBadRequest, errHeadNoProps(t.si)
+			}
 		}
 		return 0, nil // legacy direct read access (GET, HEAD)
 	}
@@ -929,7 +932,7 @@ func (t *target) httpobjget(w http.ResponseWriter, r *http.Request, apireq *apiR
 	)
 	lom, ecode, err = t.getObject(w, r, apireq.dpq, apireq.bck, lom)
 	if err != nil {
-		t._erris(w, r, err, ecode, apireq.dpq.silent)
+		t.writeErrSilentIf(w, r, err, ecode, apireq.dpq.silent)
 	}
 	core.FreeLOM(lom)
 }
@@ -949,13 +952,17 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		blobDownload = cos.IsParseBool(r.Header.Get(apc.HdrBlobDownload))
 		thresholdStr = r.Header.Get(apc.HdrBlobThreshold)
 	)
-
-	// two special flows
-	switch {
-	case dpq.get(apc.QparamETLName) != "":
+	if dpq.get(apc.QparamETLName) != "" {
+		if versionID := dpq.get(apc.QparamVersionID); versionID != "" {
+			return lom, http.StatusNotImplemented, errVersionNA(versionID)
+		}
 		t.inlineETL(w, r, dpq, lom)
 		return lom, 0, nil
-	case blobDownload || thresholdStr != "":
+	}
+
+	hasS3Conds := dpq.s3conds(r.Header)
+	if (blobDownload || thresholdStr != "") && !dpq.has(apc.QparamVersionID) && !hasS3Conds {
+		// regular GET handles S3 preconditions and version selection
 		if done, ecode, err := t.getBlob(w, r, dpq, lom, blobDownload, thresholdStr); done {
 			return lom, ecode, err
 		}
@@ -977,6 +984,7 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		goi.t = t
 		goi.lom = lom
 		goi.dpq = dpq
+		goi.hasS3Conds = hasS3Conds
 		goi.req = r
 		goi.w = w
 		goi.ctx = context.Background()
@@ -1003,61 +1011,8 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 
 	// do
 	if ecode, err := goi.getObject(); err != nil {
-		// stats
-		vlabs := map[string]string{stats.VlabBucket: bck.Cname("")}
-		switch {
-		// checked first: an object that loaded with goi.isIOErr set (e.g., the
-		// rebalance double-check) and then failed during response transmission
-		// is still a client-side transmit error
-		case goi.txerr == txerrSlowClient:
-			t.statsT.IncWith(stats.ErrGetSlowClientCount, vlabs)
-			t.statsT.IncWith(stats.ErrGetCount, vlabs)
-
-			cnt := t.statsT.Get(stats.ErrGetSlowClientCount)
-			cos.SparseWarn(cmn.Rom.V(5, cos.ModAIS), cnt, "(transmit)", goi.lom.Cname(), "err:", goi.slowClient())
-		case goi.txerr == txerrClientGone:
-			if goi.lom.IsFeatureSet(feat.CountClientDisconnectStats) {
-				t.statsT.IncWith(stats.ErrGetCount, vlabs)
-			}
-
-		// I/O error by:
-		// (a) local context (see `goi.isIOErr = true`), or by
-		// (b) wrapped syscall/errno
-		case goi.isIOErr || cos.IsIOError(err):
-			t.statsT.IncWith(stats.ErrGetCount, vlabs)
-			t.statsT.IncWith(stats.IOErrGetCount, vlabs)
-
-			cnt := t.statsT.Get(stats.IOErrGetCount)
-			cos.SparseWarn(cmn.Rom.V(5, cos.ModAIS), cnt, t, "GET local I/O error:", goi.lom.Cname(), "err:", err)
-
-		case cos.IsNotExist(err, ecode):
-			if goi.lom.IsFeatureSet(feat.CountObjectNotFoundStats) {
-				t.statsT.IncWith(stats.ErrGetCount, vlabs)
-			}
-
-		default:
-			t.statsT.IncWith(stats.ErrGetCount, vlabs)
-		}
-
-		// handle right here, return nil
-		if err != cmn.ErrGetTxBenign && !isErrGetTxSevere(err) {
-			goi.lom.UncacheDel()
-
-			// remote backend stopped sending (see ais/backend/rdl.go); includes mid-body cold GET
-			if cmn.IsErrRemoteGetTimeout(err) {
-				ecode = http.StatusGatewayTimeout
-			}
-
-			if dpq.isS3 {
-				ei := s3.ErrInfo{Err: err, Status: ecode}
-				if ecode == http.StatusNotFound {
-					ei.Code = s3.NoSuchKey
-				}
-				s3.WriteErr(w, r, ei)
-			} else {
-				t._erris(w, r, err, ecode, !goi.isIOErr /*silent*/)
-			}
-		}
+		goi.statsErr(err, ecode)
+		goi.writeErr(err, ecode)
 	}
 	lom = goi.lom
 	freeGOI(goi)
@@ -1069,14 +1024,16 @@ func _validateWarmGet(lom *core.LOM, latestVer bool /*apc.QparamLatestVer*/) boo
 	case !lom.Bck().IsCloud() && !lom.Bck().IsRemoteAIS():
 		return false
 	case !latestVer:
-		return lom.VersionConf().ValidateWarmGet || lom.VersionConf().Sync // bucket prop
+		conf := lom.VersionConf()
+		return conf.ValidateWarmGet || conf.Sync
 	default:
 		return true
 	}
 }
 
-func (t *target) _erris(w http.ResponseWriter, r *http.Request, err error, code int, silent bool) {
-	if silent /*e.g,. apc.QparamSilent*/ || code == http.StatusNotFound {
+// write error; do not log when requested (e.g., apc.QparamSilent) or 404
+func (t *target) writeErrSilentIf(w http.ResponseWriter, r *http.Request, err error, code int, silent bool) {
+	if silent || code == http.StatusNotFound {
 		t.writeErr(w, r, err, code, Silent)
 	} else {
 		t.writeErr(w, r, err, code)
@@ -1256,7 +1213,7 @@ func (t *target) httpobjdelete(w http.ResponseWriter, r *http.Request, apireq *a
 			return
 		}
 		uploadID := apireq.dpq.get(apc.QparamMptUploadID)
-		if ecode, err := t.ups.abort(r, lom, uploadID, false /*force*/, false /*skipBackend*/); err != nil {
+		if ecode, err := t.ups.abort(r, lom, uploadID, false /*force*/, false /*skipBackend*/, false /*locked*/); err != nil {
 			t.writeErr(w, r, err, ecode)
 		}
 		return
@@ -1448,8 +1405,8 @@ func (t *target) _checkLocked(w http.ResponseWriter, r *http.Request, bck *meta.
 
 // Native HEAD /v1/objects/<bucket-name>/<object-name>
 //
-// Deprecation notice: requests without a nonempty `props` query select the deprecated v1 response;
-// specify `props` to select object HEAD v2. S3 compatibility HEAD(object) uses its own handler.
+// `props` is required by the gateway and by direct target access (see _verifyUnsigned);
+// intra-cluster probes may omit it
 func (t *target) httpobjhead(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
 	if err := t.parseReq(w, r, apireq); err != nil {
 		return
@@ -1464,174 +1421,12 @@ func (t *target) httpobjhead(w http.ResponseWriter, r *http.Request, apireq *api
 		return
 	}
 
-	var (
-		err   error
-		ecode int
-		lom   = core.AllocLOM(objName)
-	)
-	switch {
-	case apireq.dpq.get(apc.QparamProps) != "":
-		ecode, err = t.objHeadV2(r, w.Header(), apireq.dpq, apireq.bck, lom)
-	default:
-		ecode, err = t.objHead(r, w.Header(), apireq.dpq, apireq.bck, lom)
-	}
+	lom := core.AllocLOM(objName)
+	ecode, err := t.objHeadV2(r, w.Header(), apireq.dpq, apireq.bck, lom)
 	core.FreeLOM(lom)
 	if err != nil {
-		t._erris(w, r, err, ecode, apireq.dpq.silent)
+		t.writeErrSilentIf(w, r, err, ecode, apireq.dpq.silent)
 	}
-}
-
-// Deprecated: legacy native HEAD v1 implementation; use objHeadV2 for new callers.
-//
-// NOTE: sets whdr.ContentLength = obj-size, with no response body
-//
-// Returns non-standard HTTP status codes:
-// - 409 (Conflict): local and remote object metadata mismatch when latest=true
-// - 410 (Gone): remote backend returned 404 when latest=true (object was deleted remotely)
-// - 429 (TooManyRequests): remote backend is throttling requests
-// - 503 (ServiceUnavailable): remote backend is temporarily unavailable
-func (t *target) objHead(r *http.Request, whdr http.Header, dpq *dpq, bck *meta.Bck, lom *core.LOM) (int, error) {
-	var (
-		started     = mono.NanoTime()
-		fltPresence int
-		exists      bool
-		err         error
-	)
-	if tmp := dpq.get(apc.QparamFltPresence); tmp != "" {
-		var erp error
-		fltPresence, erp = strconv.Atoi(tmp)
-		debug.AssertNoErr(erp)
-	}
-
-	// 1. initialize bucket and load LOM
-	if err = lom.InitBck(bck); err != nil {
-		if cmn.IsErrBucketNought(err) {
-			return http.StatusNotFound, err
-		}
-		return 0, err
-	}
-
-	err = lom.Load(true /*cache it*/, false /*locked*/)
-	switch {
-	case err == nil:
-		exists = true
-		if fltPresence == apc.FltExistsOutside {
-			return 0, fmt.Errorf(fmtOutside, lom.Cname(), fltPresence)
-		}
-		if apc.IsFltNoProps(fltPresence) {
-			return 0, nil // early return: found locally, no props needed
-		}
-	case cmn.IsErrObjNought(err):
-		// object not found locally - try restore if requested
-		if fltPresence == apc.FltPresentCluster {
-			// try to fix local placement if present-on-this-node-but-misplaced
-			exists = lom.RestoreToLocation()
-		}
-	default:
-		return 0, err
-	}
-
-	// 2. handle not-found-locally for AIS buckets or presence-required filters
-	if !exists && (bck.IsAIS() || apc.IsFltPresent(fltPresence)) {
-		return http.StatusNotFound, cos.NewErrNotFound(t, lom.Cname())
-	}
-
-	// 3. build object properties from local data
-	var (
-		op    = cmn.ObjectProps{Name: lom.ObjName, Bck: *lom.Bucket(), Present: exists}
-		hasEC bool
-	)
-	if exists {
-		op.ObjAttrs = *lom.ObjAttrs()
-
-		op.Location = lom.Location()
-		op.Mirror.Copies = lom.NumCopies()
-		op.Mirror.Paths = lom.MirrorPaths()
-		if lom.ECEnabled() {
-			if md, err := ec.ObjectMetadata(lom.Bck(), lom.ObjName); err == nil {
-				hasEC = true
-				op.EC.DataSlices = md.Data
-				op.EC.ParitySlices = md.Parity
-				op.EC.IsECCopy = md.IsCopy
-				op.EC.Generation = md.Generation
-			}
-		}
-	}
-
-	// 4. Cold HEAD: check remote backend if object not found locally or if latest version requested
-	latest := dpq.latestVer
-	if !exists || latest {
-		oa, ecode, err := t.HeadCold(context.Background(), lom, r)
-		if err != nil {
-			switch {
-			case ecode == http.StatusTooManyRequests || ecode == http.StatusServiceUnavailable:
-				debug.Func(func() { debug.Assertf(cmn.IsErrTooManyRequests(err), "expecting err-remote-retriable, got %T", err) })
-			case ecode != http.StatusNotFound:
-				err = cmn.NewErrFailedTo(t, "HEAD", lom.Cname(), err)
-			case latest:
-				ecode = http.StatusGone
-			}
-			return ecode, err
-		}
-		if apc.IsFltNoProps(fltPresence) {
-			return 0, nil // early return: found remotely, no props needed
-		}
-
-		// reconcile local vs remote attrs
-		switch {
-		case exists && latest:
-			// verify local matches remote (compare with lom.CheckRemoteMD)
-			if e := op.ObjAttrs.CheckEq(oa); e != nil {
-				return http.StatusConflict, cmn.NewErrRemoteMetadataMismatch(e)
-			}
-		case !exists:
-			// NOTE: Present stays false after cold HEAD (not cached locally)
-			op.ObjAttrs = *oa // use remote attrs
-			op.ObjAttrs.Atime = 0
-		}
-	}
-
-	// 5. serialize to response headers
-	_opToHeader(&op, whdr, hasEC)
-
-	// 6. stats
-	delta := mono.SinceNano(started)
-	vlabs := bvlabs(bck)
-	t.statsT.IncWith(stats.HeadCount, vlabs)
-	t.statsT.AddWith(
-		cos.NamedVal64{Name: stats.HeadLatencyTotal, Value: delta, VarLabs: vlabs},
-	)
-	return 0, nil
-}
-
-// serialize ObjectProps to response headers
-// - note `hasEC` special case
-// - using "Content-Length" to deliver object size (attribute)
-// - https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html
-func _opToHeader(op *cmn.ObjectProps, hdr http.Header, hasEC bool) {
-	hdr.Set(cos.HdrContentLength, strconv.FormatInt(op.ObjAttrs.Size, 10))
-	cmn.ToHeader(&op.ObjAttrs, hdr, op.ObjAttrs.Checksum())
-	cmn.ETagToHeader(&op.ObjAttrs, hdr)
-	if op.ObjAttrs.Cksum == nil {
-		op.ObjAttrs.Cksum = cos.NoneCksum
-	}
-
-	errIter := cmn.IterFields(op, func(tag string, field cmn.IterField) (error, bool) {
-		if !hasEC && strings.HasPrefix(tag, "ec.") {
-			return nil, false
-		}
-		if tag[0] == '.' {
-			return nil, false
-		}
-		v := field.String()
-		if v == "" {
-			return nil, false
-		}
-		name := cmn.PropToHeader(tag)
-		hdr.Set(name, v)
-		return nil, false
-	})
-	debug.AssertNoErr(errIter)
 }
 
 // PATCH /v1/objects/<bucket-name>/<object-name>
@@ -1694,8 +1489,7 @@ func (t *target) httpobjpatch(w http.ResponseWriter, r *http.Request, apireq *ap
 		cmn.CopyReservedCust(lom.GetCustomMD() /*from*/, custom /*to*/)
 		lom.SetCustomMD(custom)
 	} else {
-		cloneMD := maps.Clone(lom.GetCustomMD()) // (CoW)
-		lom.SetCustomMD(cloneMD)
+		lom.OwnCustomMD(false /*rlock*/) // already wlocked
 		if err := lom.ObjAttrs().AddCustomMD(custom); err != nil {
 			lom.Unlock(true)
 			t.writeErrf(w, r, "%s: %v", lom.Cname(), err)

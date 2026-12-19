@@ -246,7 +246,7 @@ func (t *target) abortMptS3(w http.ResponseWriter, r *http.Request, dpq *dpq, it
 	}
 
 	uploadID := dpq.get(s3.QparamMptUploadID)
-	ecode, err = t.ups.abort(r, lom, uploadID, false /*force*/, false /*skipBackend*/)
+	ecode, err = t.ups.abort(r, lom, uploadID, false /*force*/, false /*skipBackend*/, false /*locked*/)
 	if cos.IsNotExist(err) {
 		err = s3.NewErrNoSuchUpload(uploadID, nil)
 	}
@@ -302,8 +302,8 @@ func (t *target) listUploadsMptS3(w http.ResponseWriter, r *http.Request, bck *m
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusBadRequest, Code: s3.ErrCodeInvalidArgument})
 		return
 	}
-	all := t.ups.toSlice()
-	result := s3.ListUploads(all, s3.ListMptUploadsParams{
+	all := t.ups.list(bck.Name)
+	result := s3.PageUploads(all, s3.ListMptUploadsParams{
 		BckName:        bck.Name,
 		Prefix:         dpq.get(s3.QparamPrefix),
 		KeyMarker:      dpq.get(s3.QparamMptKeyMarker),
@@ -315,6 +315,23 @@ func (t *target) listUploadsMptS3(w http.ResponseWriter, r *http.Request, bck *m
 	w.Header().Set(cos.HdrContentType, cos.ContentXML)
 	sgl.WriteTo2(w)
 	sgl.Free()
+}
+
+func (ups *ups) list(bckName string) []s3.UploadInfoResult {
+	ups.RLock()
+	defer ups.RUnlock()
+	all := make([]s3.UploadInfoResult, 0, len(ups.m))
+	for id, up := range ups.m {
+		lom := up.u.Lom()
+		if bckName == "" || lom.Bck().Name == bckName {
+			all = append(all, s3.UploadInfoResult{
+				Key:       lom.ObjName,
+				UploadID:  id,
+				Initiated: up.u.Created(),
+			})
+		}
+	}
+	return all
 }
 
 // Acts on an already multipart-uploaded object, returns `partNumber` (URL query) part of the object
@@ -341,8 +358,17 @@ func (t *target) getPartMptS3(w http.ResponseWriter, r *http.Request, bck *meta.
 	lom.Lock(false)
 	defer lom.Unlock(false)
 
+	versionID := dpq.get(s3.QparamVersionID)
 	if err := lom.Load(true, true); err != nil {
-		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
+		if versionID != "" && cos.IsNotExist(err) && lom.Bck().IsRemote() {
+			writeErrVersionS3(w, r, versionID)
+		} else {
+			s3.WriteErr(w, r, s3.ErrInfo{Err: err})
+		}
+		return
+	}
+	if versionID != "" && !versionMatches(lom.Bck(), lom, versionID) {
+		writeErrVersionS3(w, r, versionID)
 		return
 	}
 	// load chunk manifest and find out the part num's offset & size
@@ -355,6 +381,11 @@ func (t *target) getPartMptS3(w http.ResponseWriter, r *http.Request, bck *meta.
 	chunk, err := manifest.GetChunk(int(partNum))
 	if err != nil {
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusNotFound})
+		return
+	}
+
+	// preconditions apply to the (whole) object - evaluate under rlock, once the part is known to exist
+	if dpq.s3conds(r.Header) && s3ReadConds(w, r, lom, s3.GetValidators(lom)) {
 		return
 	}
 

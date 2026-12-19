@@ -49,6 +49,7 @@ AIS exposes a *pure* S3 surface for seamless compatibility and a *native* API fo
 * [Supported Operations](#supported-operations)
   * [PUT / GET / HEAD](#put--get--head)
   * [Conditional writes](#conditional-writes)
+  * [Conditional reads](#conditional-reads)
   * [Range reads](#range-reads)
   * [Multipart uploads (aws CLI)](#multipart-uploads-with-aws-cli)
   * [Presigned requests](#presigned-s3-requests)
@@ -364,6 +365,37 @@ A rejected condition leaves the in-cluster copy of the object as is. If that cop
 - per batch: prefetch or copy with `--latest` - see [Lesser scope](/docs/out_of_band.md#lesser-scope).
 
 Conditional PUTs to S3 and OCI always reach the remote store. Any other PUT that supplies a checksum matching the in-cluster object is a no-op, unless the bucket's chunking policy applies to the object.
+
+### Conditional reads
+
+GET and HEAD evaluate `If-Match`, `If-None-Match`, `If-Modified-Since`, and `If-Unmodified-Since` against the `ETag` and `Last-Modified` of the object they return - the same values that GET and HEAD return. Evaluation follows [RFC 9110, section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2), as Amazon S3 does, and takes place before any range is applied:
+
+| Condition | Result |
+| --- | --- |
+| `If-Match` does not match, or (without `If-Match`) the object was modified after `If-Unmodified-Since` | 412 `PreconditionFailed` |
+| `If-None-Match` matches, or (without `If-None-Match`) the object was not modified after `If-Modified-Since` | 304 Not Modified |
+
+The same applies to GET by `partNumber`: the conditions refer to the whole object, not the part. A GET that carries conditions does not use [blob download](/docs/howto_large_cold_objects.md#boto3-and-other-s3-clients); it falls back to a regular GET. Conditions are not evaluated for a GET that requests an inline [ETL](/docs/etl.md) transformation (`etl_name`): the transformed content has no stored `ETag` or `Last-Modified` to compare against. A cold HEAD uses the validators available from the backend. Without an `ETag`, an `If-Match` list fails and an `If-None-Match` list cannot match. Wildcards still check existence. Without `Last-Modified`, date conditions are ignored.
+
+The object to evaluate:
+
+- in the cluster: the in-cluster copy;
+- not in the cluster (cold GET and HEAD): the remote object, as described by the metadata that the backend returns with the response;
+  - when backend metadata suffices to evaluate the conditions, cold GET returns 304 or 412 without downloading the object;
+  - when a condition needs a validator that the backend did not return, cold GET downloads the object first and evaluates against the in-cluster copy;
+- with `versioning.validate_warm_get` or `versioning.synchronize` in the bucket (or the native `--latest` option), GET checks the remote object first: if it has changed, GET proceeds as cold GET (above); otherwise, the in-cluster copy is current.
+
+Without these, GET does not consult the remote backend for an object in the cluster: a remote object updated out of band is not seen until the in-cluster copy is updated - see [Out-of-band updates](/docs/out_of_band.md#out-of-band-updates).
+
+### Version IDs on reads
+
+S3 GET and HEAD with `versionId` serve an exact match from the in-cluster copy first. If that copy is absent or differs, `versioning.validate_warm_get` or `versioning.synchronize` in the bucket (or the native `--latest` option) allows AIStore to check the current backend object. A cold GET checks the version from its backend response and returns 501 without downloading the object when the version differs. A HEAD checks the version from backend HEAD metadata.
+
+A version mismatch returns HTTP 501 (`NotImplemented`). If the backend lookup fails, AIStore returns the lookup error. Versioned reads by `partNumber` and requests signed for the backend require a matching in-cluster copy. Inline ETL with `versionId` returns 501.
+
+Native GET and HEAD take the same `versionId` query parameter, with the same rules (Go API: `api.GetArgs.Query` and `api.HeadArgs.VersionID`). A HEAD that asks for in-cluster presence only (`presence`) returns 404 when the in-cluster version differs.
+
+An empty, repeated, or longer than 1KiB `versionId` is rejected with 400; the same applies to the multipart `uploadId`.
 
 ### Range reads
 
