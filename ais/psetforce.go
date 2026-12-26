@@ -123,35 +123,45 @@ func (p *proxy) _setPrimary(w http.ResponseWriter, r *http.Request, npsi *meta.S
 	var (
 		urlPath = apc.URLPathDaeProxy.Join(npsi.ID())
 		q       = url.Values{apc.QparamPrepare: []string{"true"}}
-		args    = allocBcArgs()
+		npname  = npsi.StringEx()
 	)
-	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: urlPath, Query: q}
 
 	cluMeta, errM := p.cluMeta(cmetaFillOpt{skipSmap: true, skipPrimeTime: true})
 	if errM != nil {
 		p.writeErr(w, r, errM)
 		return
 	}
-	args.req.Body = cos.MustMarshal(cluMeta)
-
-	npname := npsi.StringEx()
-
-	args.to = core.AllNodes
-	results := p.bcastGroup(args)
-	freeBcArgs(args)
-	for _, res := range results {
-		if res.err == nil {
-			continue
-		}
-		err := res.errorf("node %s failed to set primary %s in the prepare phase (err: %v)", res.si, npname, res.err)
-		p.writeErr(w, r, err)
-		freeBcastRes(results)
-		return
+	// settingNewPrimary blocks new publications; wait out one already in progress
+	p.owner.smap.mu.Lock()
+	smap := p.owner.smap.get()
+	p.owner.smap.mu.Unlock()
+	if smap.SoftVersion != "" {
+		cluMeta.Smap = smap
 	}
-	freeBcastRes(results)
+
+	// targets only acknowledge prepare; send cluster metadata to proxies only
+	for _, group := range []int{core.Proxies, core.Targets} {
+		args := allocBcArgs()
+		args.req = cmn.HreqArgs{Method: http.MethodPut, Path: urlPath, Query: q}
+		if group == core.Proxies {
+			args.req.Body = cos.MustMarshal(cluMeta)
+		}
+		args.to, args.smap = group, smap
+		results := p.bcastGroup(args)
+		freeBcArgs(args)
+		for _, res := range results {
+			if res.err != nil {
+				err := res.errorf("node %s failed to set primary %s in the prepare phase (err: %v)", res.si, npname, res.err)
+				p.writeErr(w, r, err)
+				freeBcastRes(results)
+				return
+			}
+		}
+		freeBcastRes(results)
+	}
 
 	//
-	// (I.2) Prepare phase - local changes.
+	// (I.2) stop metasync locally before asking peers to commit the primary change
 	//
 	err := p.owner.smap.modify(&smapModifier{pre: func(_ *smapModifier, clone *smapX) error {
 		clone.Primary = npsi
@@ -164,10 +174,10 @@ func (p *proxy) _setPrimary(w http.ResponseWriter, r *http.Request, npsi *meta.S
 	// (II) Commit phase.
 	//
 	q.Set(apc.QparamPrepare, "false")
-	args = allocBcArgs()
+	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: urlPath, Query: q}
 	args.to = core.AllNodes
-	results = p.bcastGroup(args)
+	results := p.bcastGroup(args)
 	freeBcArgs(args)
 	for _, res := range results {
 		if res.err == nil {
@@ -361,6 +371,7 @@ func (p *proxy) forceJoin(w http.ResponseWriter, r *http.Request, npid string, q
 		p.owner.smap.put(cm.Smap)
 		p.owner.bmd.put(cm.BMD)
 		p.owner.rmd.put(cm.RMD)
+		p.regSoftVersionHK()
 
 		p.writeErr(w, r, err)
 		return
@@ -562,7 +573,7 @@ func (p *proxy) msyncForceAll(w http.ResponseWriter, r *http.Request, msg *apc.A
 		victimVer = int64(v)
 	}
 
-	// 1. Smap (special care)
+	// 1. after force-join, distribute a Smap newer than both clusters' copies before sending the rest
 	nver := max(cm.Smap.Version, victimVer) + 100
 	nlog.Warningln("metasync \"bumped\" Smap", cm.Smap.Version, "=>", nver)
 	sctx := &smapModifier{
@@ -599,16 +610,21 @@ func (p *proxy) msyncForceAll(w http.ResponseWriter, r *http.Request, msg *apc.A
 // becoming
 //
 
-func (p *proxy) becomeNewPrimary(proxyIDToRemove string) {
+func (p *proxy) becomeNewPrimary(vr *VoteRecord) {
 	ctx := &smapModifier{
 		pre:   p._becomePre,
 		final: p._becomeFinal,
-		sid:   proxyIDToRemove,
+	}
+	if vr != nil {
+		ctx.sid = vr.Primary
+		ctx.voteUUID, ctx.voteVer = vr.Smap.UUID, vr.Smap.SoftVersion
 	}
 	err := p.owner.smap.modify(ctx)
 	cos.AssertNoErr(err)
+	p.regSoftVersionHK()
 }
 
+// on election or handoff, initialize primary state before publishing self as primary
 func (p *proxy) _becomePre(ctx *smapModifier, clone *smapX) error {
 	if !clone.isPresent(p.si) {
 		cos.Assertf(false, "%s must always be present in the %s", p.si, clone.pp())
@@ -624,11 +640,16 @@ func (p *proxy) _becomePre(ctx *smapModifier, clone *smapX) error {
 
 	p.iniPrimaryState() // allocate _before_ publishing the clone that makes isPrimary(self) true
 	clone.Primary = clone.GetProxy(p.SID())
+	clone.recoverVoteVersion(ctx.voteUUID, ctx.voteVer)
+	if clone.SoftVersion != "" {
+		clone.Primary.SoftVersion = cmn.VersionAIStore
+	}
 	clone.Version += 100
 	clone.staffIC()
 	return nil
 }
 
+// after taking over, refresh cluster URLs and distribute metadata and IC ownership
 func (p *proxy) _becomeFinal(ctx *smapModifier, clone *smapX) {
 	var (
 		bmd   = p.owner.bmd.get()
@@ -637,6 +658,7 @@ func (p *proxy) _becomeFinal(ctx *smapModifier, clone *smapX) {
 		pairs = []revsPair{{clone, msg}, {bmd, msg}, {rmd, msg}}
 	)
 	nlog.Infoln(p.String(), "distributing [", clone.String(), bmd.String(), rmd.String(), "]")
+	p.logSoftVersion(clone)
 	config, err := p.ensureConfigURLs()
 	if err != nil {
 		nlog.Errorln(err)
@@ -851,6 +873,11 @@ func (p *proxy) daeSetPrimary(w http.ResponseWriter, r *http.Request) {
 			p.writeErrf(w, r, "%s: failed to receive clu-meta: %v", p, err)
 			return
 		}
+		// recvCluMeta tolerates older and equal revisions
+		if cluMeta.Smap != nil && cluMeta.Smap.higherSoftVersion(p.owner.smap.get()) {
+			p.writeErrf(w, r, "%s: cannot prepare primary change without cluster software level %s", p, cluMeta.Smap.SoftVersion)
+			return
+		}
 	}
 
 	// self
@@ -861,7 +888,7 @@ func (p *proxy) daeSetPrimary(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !prepare {
-			p.becomeNewPrimary("")
+			p.becomeNewPrimary(nil)
 		}
 		return
 	}
@@ -880,6 +907,7 @@ func (p *proxy) daeSetPrimary(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	// commit the handoff locally on the other proxies
 	ctx := &smapModifier{pre: func(_ *smapModifier, clone *smapX) error { clone.Primary = psi; return nil }}
 	err = p.owner.smap.modify(ctx)
 	debug.AssertNoErr(err)

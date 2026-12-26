@@ -81,7 +81,7 @@ func (p *proxy) bootstrap() {
 		}
 	}
 
-	// 4: start as primary
+	// 4: start as provisional primary
 	if prim.isSmap || prim.isCfg || prim.isEP {
 		// log
 		switch {
@@ -221,9 +221,73 @@ func (p *proxy) secondaryStartup(smap *smapX, primaryURLs ...string) error {
 	return nil
 }
 
-// Proxy/gateway that is, potentially, the leader of the cluster.
+// include our version at startup only if the cluster has published its software level
+func (p *proxy) startupSelf(smap *smapX) *meta.Snode {
+	si := p.si.Clone()
+	if smap != nil && smap.SoftVersion != "" {
+		si.SoftVersion = cmn.VersionAIStore
+	}
+	return si
+}
+
+// membership and cluster software version can come from different revisions
+func maxStartupSmap(a, b *smapX) *smapX {
+	if a == nil {
+		return b
+	}
+	if a.Version < b.Version {
+		a, b = b, a
+	}
+	return keepSoftVersion(a, b)
+}
+
+// adopt membership and revision, keeping the higher Smap.SoftVersion for the same cluster UUID
+// (the self-join that follows reports it - see restoreSoftVersion)
+func keepSoftVersion(adopted, known *smapX) *smapX {
+	if known != nil && adopted.UUID == known.UUID && known.higherSoftVersion(adopted) {
+		adopted = adopted.clone()
+		adopted.SoftVersion = known.SoftVersion
+	}
+	return adopted
+}
+
+// change-of-mind #1 and #2 bypass startupWeights: include joins during discovery
+func (p *proxy) adoptStartupSmap(smap *smapX) *smapX {
+	p.owner.smap.mu.Lock()
+	defer p.owner.smap.mu.Unlock()
+
+	smap = keepSoftVersion(smap, p.owner.smap.get())
+	pr := p.primary()
+	pr.reg.mpl.Lock()
+	for _, reg := range pr.reg.pool {
+		smap = keepSoftVersion(smap, reg.Smap)
+	}
+	pr.reg.pool = nil
+	pr.reg.mpl.Unlock()
+	smap.Pmap[p.SID()] = p.startupSelf(smap)
+	p.owner.smap.put(smap)
+	return smap
+}
+
+// keep the higher Smap.SoftVersion even if it comes from an older Smap revision
+func (p *proxy) mergeSoftVersions(clone, other *smapX) {
+	if other.higherSoftVersion(clone) {
+		clone.SoftVersion = other.SoftVersion
+	}
+	if clone.SoftVersion == "" {
+		return
+	}
+	debug.Assert(clone.isPrimary(p.si))
+	if err := clone.checkSoftVersion(); err != nil {
+		cos.ExitLog(err)
+	}
+	p.primary().setSoftVersion(clone, p.SID())
+}
+
+// Provisional primary: proxy/gateway that is, potentially, the leader of the cluster.
 // It waits a configured time for other nodes to join,
-// discovers cluster-wide metadata, and resolve remaining conflicts.
+// discovers cluster-wide metadata, and resolves remaining conflicts.
+// It then either starts the cluster as primary or yields to the elected one (see "change-of-mind").
 //
 // Background:
 //   - Each proxy/gateway stores a local copy of the cluster map (Smap)
@@ -237,7 +301,7 @@ func (p *proxy) secondaryStartup(smap *smapX, primaryURLs ...string) error {
 // is key to understanding how network address changes propagate:
 //
 // 1. Primary starts with a fresh Smap seeded with self. The loaded Smap, if any,
-//    contributes only UUID and Version - its Pmap/Tmap entries are intentionally
+//    contributes UUID, version, creation time and SoftVersion - its Pmap/Tmap entries are intentionally
 //    discarded during this first phase. This eliminates stale-address conflicts and
 //    helps the primary determine whether it is truly the designated leader
 //    (with no prior joins, the chances of a "change-of-mind" are minimized).
@@ -278,13 +342,13 @@ func (p *proxy) secondaryStartup(smap *smapX, primaryURLs ...string) error {
 
 func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets int, prim primRes) {
 	var (
-		smap          = newSmap()
-		uuid, created string
-		haveJoins     bool
+		smap              = newSmap()
+		uuid, created     string
+		haveJoins, newClu bool
 	)
 	// 1: init Smap to accept reg-s
 	p.owner.smap.mu.Lock()
-	si := p.si.Clone()
+	si := p.startupSelf(loadedSmap)
 	smap.Primary = si
 	smap.addProxy(si)
 	p.primary().startingUp = true
@@ -294,6 +358,7 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 	if loadedSmap != nil {
 		smap.UUID = loadedSmap.UUID
 		smap.Version = loadedSmap.Version
+		smap.SoftVersion = loadedSmap.SoftVersion
 		smap.CreationTime = loadedSmap.CreationTime
 	}
 	p.owner.smap.put(smap)
@@ -307,9 +372,8 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 			if _, err := maxVerSmap.IsDupNet(p.si); err != nil {
 				cos.ExitLogf("%s: %v", cmn.BadSmapPrefix, err)
 			}
-			maxVerSmap.Pmap[p.SID()] = p.si
-			p.owner.smap.put(maxVerSmap)
-			p.clearRegpool()
+			p.warnStartupJoins(p.owner.smap.get(), maxVerSmap)
+			maxVerSmap = p.adoptStartupSmap(maxVerSmap)
 			nlog.Infof("%s: change-of-mind #1: joining via %s[P])", p.si, maxVerSmap.Primary.StringEx())
 			if err := p.secondaryStartup(maxVerSmap); err != nil {
 				cos.ExitLogf("%s: %v", cmn.BadSmapPrefix, err)
@@ -336,21 +400,17 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 		before.Smap, before.BMD, before.RMD, before.EtlMD = smap, p.owner.bmd.get(), p.owner.rmd.get(), p.owner.etl.get()
 		before.Config, _ = p.owner.config.get()
 
-		forcePrimaryChange := prim.isCfg || prim.isEP
-		smap = p.regpoolMaxVer(&before, &after, forcePrimaryChange)
+		forcePrimaryChange := prim.isEP
+		smap, newClu = p.regpoolMaxVer(&before, &after, loadedSmap, forcePrimaryChange)
 		if !smap.isPrimary(p.si) {
 			p.owner.smap.put(smap)
 			p.owner.smap.mu.Unlock()
 			p.clearRegpool()
+			p.warnStartupJoins(before.Smap, smap)
 			nlog.Infof("%s: change-of-mind #3: joining via %s", p, smap.Primary.StringEx())
 			if err := p.secondaryStartup(smap); err != nil {
 				cos.ExitLogf("%s: %v", cmn.BadSmapPrefix, err)
 			}
-
-			// TODO:
-			// - nodes admitted prior to change-of-mind (#1, #3) never get Smap from us (no step-2 metasync);
-			// - those nodes may wait out `join_startup_time` for the promised Smap and exit (K8s restart => clean rejoin)
-			// - fix on the joining node's side likely requires not marking cluster-started until Smap is valid
 			return
 		}
 
@@ -374,6 +434,12 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 	} else {
 		if loadedSmap != nil {
 			smap = loadedSmap
+			if smap.SoftVersion != "" && smap.isPrimary(p.si) {
+				smap = loadedSmap.clone()
+				smap.Primary = p.startupSelf(loadedSmap)
+				smap.Pmap[p.SID()] = smap.Primary
+				smap.Version++
+			}
 			p.owner.smap.put(smap)
 		}
 		p.owner.smap.mu.Unlock()
@@ -398,7 +464,7 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 		return
 	}
 
-	// 4.5: resolve placement weights (added in v5.2)
+	// 4.5: recheck admission after discovery and resolve placement weights
 	s, placementMsgs := p.startupWeights(smap)
 	if primary := p.primary(); primary.wver.Load() != 0 || smap.IsWeighted() {
 		primary.wver.Store(s.Version)
@@ -410,12 +476,12 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 
 	// 5:  persist and finalize w/ sync + BMD
 	if smap.UUID == "" {
-		if !daemon.cli.primary.skipStartup && smap.CountTargets() == 0 {
-			cos.ExitLog(p.String(), "cannot create cluster with no targets,", smap.StringEx())
-		}
 		clone := smap.clone()
 		if uuid == "" {
-			clone.UUID, clone.CreationTime = _newCluUUID()
+			newClu = true
+			if err := clone.initCluUUID(); err != nil {
+				cos.ExitLogf("%s: %v", p, err)
+			}
 		} else {
 			clone.UUID, clone.CreationTime = uuid, created
 		}
@@ -434,6 +500,7 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 	if err := p.owner.smap.persist(smap); err != nil {
 		cos.ExitLog(p.String(), "(primary):", err)
 	}
+	p.cleanupSoftVers(smap)
 	p.owner.smap.mu.Unlock() // ----------------------------------------------- end
 	for _, msg := range placementMsgs {
 		nlog.Errorln(msg)
@@ -441,6 +508,7 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 
 	// 7. initialize BMD
 	bmd := p.owner.bmd.get().clone()
+	p.warnStartupMetadata(smap, bmd, newClu)
 	if bmd.Version == 0 {
 		bmd.Version = 1 // init BMD
 		bmd.UUID = smap.UUID
@@ -477,6 +545,7 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 	wg := p.metasyncer.sync(pairs...)
 	wg.Wait()
 	p.markClusterStarted()
+	p.regSoftVersionHK()
 	nlog.Infoln(p.String(), "primary: cluster started up")
 	nlog.Infoln(smap.StringEx()+",", bmd.StringEx())
 
@@ -494,6 +563,35 @@ func (p *proxy) primaryStartup(loadedSmap *smapX, config *cmn.Config, ntargets i
 	p.owner.rmd.starting.Store(false)
 }
 
+// change-of-mind #1 and #3 skip the first metasync (see startupPoll)
+func (p *proxy) warnStartupJoins(boot, elected *smapX) {
+	if nt, np := boot.CountTargets(), boot.CountProxies()-1; nt > 0 || np > 0 {
+		nlog.Warningf("%s: yielding to %s after registrations (t=%d, p=%d) - nodes waiting for a Smap may need to rejoin",
+			p, elected.Primary.StringEx(), nt, np)
+	}
+}
+
+// check after discovery, before initializing an empty BMD
+func (p *proxy) warnStartupMetadata(smap *smapX, bmd *bucketMD, newClu bool) {
+	cfg, rmd := cmn.GCO.Get(), p.owner.rmd.get()
+	if newClu {
+		if bmd.Version != 0 || cfg.UUID != "" || rmd.CluID != "" {
+			nlog.Warningf("%s: no Smap recovered - generated new cluster UUID %s despite existing metadata: %s, %s, %s",
+				p, smap.UUID, bmd.StringEx(), &cfg.ClusterConfig, rmd)
+		}
+		return
+	}
+	if bmd.Version == 0 {
+		nlog.Warningf("%s: recovered %s without BMD - initializing empty BMD v1 (interrupted first startup or missing BMD replicas)",
+			p, smap.StringEx())
+	} else if bmd.UUID != smap.UUID {
+		nlog.Warningf("%s: different UUIDs in %s and %s", p, smap.StringEx(), bmd.StringEx())
+	}
+	if (cfg.UUID != "" && cfg.UUID != smap.UUID) || (rmd.CluID != "" && rmd.CluID != smap.UUID) {
+		nlog.Warningf("%s: cluster UUID mismatch: %s, %s, %s", p, smap.StringEx(), &cfg.ClusterConfig, rmd)
+	}
+}
+
 func (p *proxy) clearRegpool() {
 	primary := p.primary()
 	primary.reg.mpl.Lock()
@@ -504,17 +602,26 @@ func (p *proxy) clearRegpool() {
 // resolve unweighted targets once the Smap is assembled (under Smap lock)
 // - weighted when a super-majority of targets is: assign the mean to the rest
 // - otherwise, or when the resulting weights are invalid: start unweighted
-// - remove pre-5.2 members before counting weights; return diagnostics to log after unlocking
+// - exclude incompatible members before counting weights
 func (p *proxy) startupWeights(smap *smapX) (*smapX, []string) {
-	p.primary().startingUp = false
-	if !smap.IsWeighted() {
-		return smap, nil
+	primary := p.primary()
+	primary.startingUp = false
+	// joins during discovery may report a higher Smap.SoftVersion after regpoolMaxVer
+	primary.reg.mpl.RLock()
+	for _, reg := range primary.reg.pool {
+		if saved := reg.Smap; saved != nil && saved.UUID == smap.UUID && saved.higherSoftVersion(smap) {
+			smap = smap.clone()
+			p.mergeSoftVersions(smap, saved)
+			smap.Version = max(smap.Version, saved.Version) + 1
+		}
 	}
-
-	clone := smap.clone()
-	msgs := p._rmPre52(clone)
+	primary.reg.mpl.RUnlock()
+	clone, msgs := p.recheckStartup(smap)
 	if !clone.IsWeighted() {
 		return clone, msgs
+	}
+	if clone == smap {
+		clone = smap.clone()
 	}
 	var (
 		n, nw   = len(clone.Tmap), 0
@@ -561,10 +668,14 @@ func _clearWeights(clone *smapX) {
 	}
 }
 
-func _newCluUUID() (uuid, creationTime string) {
-	uuid = cos.GenUUID()
-	creationTime = time.Now().UTC().Format(cos.DateTimeSec)
-	return
+// stateless proxies alone cannot tell a new cluster from a restart with late targets
+func (m *smapX) initCluUUID() error {
+	if m.CountTargets() == 0 && !daemon.cli.primary.skipStartup {
+		return fmt.Errorf("cannot create cluster with no (compatible) targets, %s", m.StringEx())
+	}
+	m.UUID = cos.GenUUID()
+	m.CreationTime = time.Now().UTC().Format(cos.DateTimeSec)
+	return nil
 }
 
 func (p *proxy) _cluConfig(smap *smapX) (config *globalConfig, err error) {
@@ -584,9 +695,8 @@ func (p *proxy) _cluConfig(smap *smapX) (config *globalConfig, err error) {
 		}
 	}
 
-	// update _or_ create version 1; set config (primary, original, discovery) URLs
-	// NOTE: using cmn.NetIntraControl network for all  three
-	config, err = p.owner.config.modify(&configModifier{
+	// on primary startup, initialize or refresh the cluster UUID and intra-control URLs
+	config, err = p.modifyConfig(&configModifier{
 		pre: func(_ *configModifier, clone *globalConfig) (bool /*updated*/, error) {
 			clone.Proxy.PrimaryURL = p.si.URL(cmn.NetIntraControl)
 			if orig != "" {
@@ -801,7 +911,7 @@ func (p *proxy) discoverMeta(smap *smapX) {
 		// FATAL: cluster integrity error (cie)
 		cos.ExitLogf("%s: split-brain uuid [%s %s] vs %s", ciError(cieMetadataUUID), p, smap.StringEx(), cm.Smap.StringEx())
 	}
-	if eq && sameVersion {
+	if eq && sameVersion && cm.Smap.SoftVersion == smap.SoftVersion {
 		return
 	}
 	if cm.Smap.Primary != nil && cm.Smap.Primary.ID() != p.SID() {
@@ -813,14 +923,13 @@ func (p *proxy) discoverMeta(smap *smapX) {
 				// If the primary in max-ver Smap version and current node only differ by `DaemonID`,
 				// overwrite the proxy entry with current `Snode` and proceed to merging Smap.
 				// TODO: Add validation to ensure `dupNode` and `p.si` only differ in `DaemonID`.
-				cm.Smap.Primary = p.si
+				cm.Smap.Primary = p.startupSelf(cm.Smap)
 				cm.Smap.delProxy(dupNode.ID())
-				cm.Smap.Pmap[p.SID()] = p.si
+				cm.Smap.Pmap[p.SID()] = cm.Smap.Primary
 				goto merge
 			}
 			nlog.Infof("%s: change-of-mind #2 %s <= max-ver %s", p, smap.StringEx(), cm.Smap.StringEx())
-			cm.Smap.Pmap[p.SID()] = p.si
-			p.owner.smap.put(cm.Smap)
+			p.adoptStartupSmap(cm.Smap)
 			return
 		}
 		// FATAL: cluster integrity error (cie)
@@ -838,6 +947,7 @@ merge:
 	} else {
 		clone.UUID = smapUUID
 	}
+	p.mergeSoftVersions(clone, cm.Smap)
 	clone.Version = max(clone.version(), cm.Smap.version()) + 1
 	p.owner.smap.put(clone)
 	p.owner.smap.mu.Unlock()
@@ -899,11 +1009,7 @@ func (p *proxy) uncoverMeta(bcastSmap *smapX) (cm cluMeta) {
 		if smap.UUID != suuid {
 			continue
 		}
-		if cm.Smap == nil {
-			cm.Smap = smap
-		} else if cm.Smap.version() < smap.version() {
-			cm.Smap = smap
-		}
+		cm.Smap = maxStartupSmap(cm.Smap, smap)
 	}
 
 	return cm
@@ -998,9 +1104,9 @@ func (p *proxy) bcastMaxVer(bcastSmap *smapX, bmds bmds, smaps smaps) (out cluMe
 				sorigin, out.Smap = cm.Smap.UUID, cm.Smap
 			case sorigin != "" && sorigin != cm.Smap.UUID: // 2. slow path
 				slowp = true
-			case !slowp && out.Smap.Version < cm.Smap.Version: // 3. fast path max(version)
-				out.Smap = cm.Smap
-				sorigin = cm.Smap.UUID
+			case !slowp:
+				out.Smap = maxStartupSmap(out.Smap, cm.Smap)
+				sorigin = out.Smap.UUID
 			}
 		}
 		if bmds != nil && cm.BMD != nil && cm.BMD.version() > 0 {
@@ -1009,6 +1115,9 @@ func (p *proxy) bcastMaxVer(bcastSmap *smapX, bmds bmds, smaps smaps) (out cluMe
 		if smaps != nil && cm.Smap != nil && cm.Smap.version() > 0 {
 			smaps[res.si] = cm.Smap
 		}
+	}
+	if bcastSmap.isPrimary(p.si) {
+		p.noteDiscoveredVersions(bcastSmap, results)
 	}
 	freeBcastRes(results)
 
@@ -1030,8 +1139,15 @@ func (p *proxy) bcastMaxVerBestEffort(smap *smapX) *smapX {
 }
 
 // reconcile registration metadata and finalize the startup Smap under the caller's Smap lock
-func (p *proxy) regpoolMaxVer(before, after *cluMeta, forcePrimaryChange bool) *smapX {
-	voteInProgress := p.regpoolMeta(before, after)
+func (p *proxy) regpoolMaxVer(before, after *cluMeta, loadedSmap *smapX, forcePrimaryChange bool) (*smapX, bool /*newClu*/) {
+	var (
+		loadedSmapVer int64
+		newClu        bool
+	)
+	if loadedSmap != nil {
+		loadedSmapVer = loadedSmap.version()
+	}
+	voteInProgress := p.regpoolMeta(before, after, loadedSmapVer)
 	if !voteInProgress && !forcePrimaryChange {
 		local := p.owner.smap.get()
 		primary := p.primary()
@@ -1050,14 +1166,17 @@ func (p *proxy) regpoolMaxVer(before, after *cluMeta, forcePrimaryChange bool) *
 			before.Smap = p.owner.smap.get().mergeNodeProps(before.Smap)
 			before.BMD, before.RMD, before.EtlMD = p.owner.bmd.get(), p.owner.rmd.get(), p.owner.etl.get()
 			before.Config, _ = p.owner.config.get()
-			voteInProgress = p.regpoolMeta(before, after)
+			voteInProgress = p.regpoolMeta(before, after, loadedSmapVer)
 		}
 		// reuse the confirmation only if it covers the latest recovered leadership
 		if confirmed != nil && !voteInProgress && after.Smap.validate() == nil &&
 			after.Smap.Primary.IsProxy() && !after.Smap.Primary.InMaintOrDecomm() &&
 			after.Smap.UUID == confirmed.UUID && after.Smap.Primary.ID() == confirmed.Primary.ID() &&
 			after.Smap.Version <= confirmed.Version {
-			return confirmed
+			// a node may have reported a higher Smap.SoftVersion during confirmation
+			confirmed = keepSoftVersion(confirmed, after.Smap)
+			confirmed.Pmap[p.SID()] = p.startupSelf(confirmed)
+			return confirmed, false
 		}
 	}
 
@@ -1065,13 +1184,30 @@ func (p *proxy) regpoolMaxVer(before, after *cluMeta, forcePrimaryChange bool) *
 	if voteInProgress {
 		before.Smap = before.Smap.clone() // (may be the current Smap - re: UUID/creation)
 		before.Smap.UUID, before.Smap.CreationTime = after.Smap.UUID, after.Smap.CreationTime
+		if after.Smap.higherSoftVersion(before.Smap) {
+			p.mergeSoftVersions(before.Smap, after.Smap)
+			before.Smap.Version++
+		}
 		nlog.Errorln("voting is in progress, continuing with potentially older", before.Smap.StringEx())
-		return before.Smap
+		after.Smap = before.Smap
+	} else {
+		runtime.Gosched()
+		newClu = p.regpoolSmap(before, after, forcePrimaryChange)
 	}
 
-	runtime.Gosched()
-
-	return p.regpoolSmap(before, after, forcePrimaryChange)
+	// registrations may have supplied a newer BMD or config than we admitted against
+	smap, msgs := p.recheckStartup(after.Smap)
+	for _, msg := range msgs {
+		nlog.Errorln(msg)
+	}
+	// count only targets that passed the admission recheck
+	if newClu {
+		if err := smap.initCluUUID(); err != nil {
+			cos.ExitLogf("%s: %v", p, err)
+		}
+		nlog.Infoln(p.String(), "new cluster UUID:", smap.UUID)
+	}
+	return smap, newClu
 }
 
 // confirm recovered leadership, temporarily releasing the caller's Smap lock
@@ -1086,7 +1222,9 @@ func (p *proxy) regpoolConfirmPrimary(local, recovered *smapX) *smapX {
 	if fresh := local.GetProxy(psi.ID()); fresh != nil {
 		psi = fresh // recovered Smap may carry obsolete endpoints and verifying key
 	}
-	if err := psi.Validate(); err != nil {
+	// if this proxy took over the recovered primary's address under a new ID,
+	// probing that address would reach self instead of a live peer primary
+	if err := psi.Validate(); err != nil || psi.URL(cmn.NetIntraControl) == p.si.URL(cmn.NetIntraControl) {
 		return nil
 	}
 
@@ -1124,12 +1262,11 @@ func (p *proxy) regpoolConfirmPrimary(local, recovered *smapX) *smapX {
 		nlog.Warningf("%s: cannot adopt confirmed %s: %v - proceeding with primary startup", p, smap, err)
 		return nil
 	}
-	smap.Pmap[p.SID()] = p.si
 	return smap
 }
 
 // recover max-version metadata from registrations and apply BMD, RMD, and config updates
-func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
+func (p *proxy) regpoolMeta(before, after *cluMeta, loadedSmapVer int64) (voteInProgress bool) {
 	*after = *before
 
 	primary := p.primary()
@@ -1139,6 +1276,8 @@ func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
 	if len(primary.reg.pool) == 0 {
 		return false
 	}
+	// compare against the loaded version rather than the working map, whose version was bumped by joins
+	maxSmapVer := loadedSmapVer
 	for _, regReq := range primary.reg.pool {
 		nsi := regReq.SI
 		if err := nsi.Validate(); err != nil {
@@ -1153,8 +1292,11 @@ func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
 						p, after.Smap.StringEx(), regReq.Smap.StringEx())
 				}
 			}
-			if after.Smap == nil || after.Smap.version() < regReq.Smap.version() {
-				after.Smap = regReq.Smap
+			if maxSmapVer < regReq.Smap.version() {
+				after.Smap = keepSoftVersion(regReq.Smap, after.Smap)
+				maxSmapVer = regReq.Smap.version()
+			} else {
+				after.Smap = keepSoftVersion(after.Smap, regReq.Smap)
 			}
 		}
 		if regReq.BMD != nil && regReq.BMD.version() > 0 && cos.IsValidUUID(regReq.BMD.UUID) {
@@ -1195,7 +1337,8 @@ func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
 	}
 	if after.Config != before.Config {
 		var err error
-		after.Config, err = p.owner.config.modify(&configModifier{
+		// persist the newer config recovered from joining nodes
+		after.Config, err = p.modifyConfig(&configModifier{
 			pre: func(_ *configModifier, clone *globalConfig) (bool, error) {
 				*clone = *after.Config
 				return true, nil
@@ -1210,7 +1353,7 @@ func (p *proxy) regpoolMeta(before, after *cluMeta) (voteInProgress bool) {
 }
 
 // reconcile joining nodes and finalize primary ownership, Smap version, and primary URL
-func (p *proxy) regpoolSmap(before, after *cluMeta, forcePrimaryChange bool) *smapX {
+func (p *proxy) regpoolSmap(before, after *cluMeta, forcePrimaryChange bool) (newClu bool) {
 	var cloned bool
 	primary := p.primary()
 
@@ -1226,18 +1369,15 @@ func (p *proxy) regpoolSmap(before, after *cluMeta, forcePrimaryChange bool) *sm
 
 	if after.Smap.version() == 0 || !cos.IsValidUUID(after.Smap.UUID) {
 		if !cloned {
-			after.Smap = after.Smap.clone() // (may be the current Smap - ditto)
+			after.Smap = after.Smap.clone() // regpoolMaxVer assigns the UUID after rechecking joins
 		}
-		after.Smap.UUID, after.Smap.CreationTime = _newCluUUID()
-		nlog.Infoln(p.String(), "new cluster UUID:", after.Smap.UUID)
-		return after.Smap
+		return true
 	}
 	if before.Smap == after.Smap {
 		if !forcePrimaryChange {
-			return after.Smap
+			return false
 		}
 	} else {
-		debug.AssertFunc(func() bool { return before.Smap.version() < after.Smap.version() })
 		nlog.Warningln("before:", before.Smap.StringEx(), "after:", after.Smap.StringEx())
 	}
 
@@ -1247,12 +1387,14 @@ func (p *proxy) regpoolSmap(before, after *cluMeta, forcePrimaryChange bool) *sm
 	if !cloned {
 		after.Smap = after.Smap.clone()
 	}
-	after.Smap.Primary = p.si
-	after.Smap.Pmap[p.SID()] = p.si
+	after.Smap.Primary = p.startupSelf(after.Smap)
+	after.Smap.Pmap[p.SID()] = after.Smap.Primary
+	p.mergeSoftVersions(after.Smap, before.Smap)
 
-	after.Smap.Version += 50
+	after.Smap.Version = max(after.Smap.Version, before.Smap.Version) + 50
 
-	config, errN := p.owner.config.modify(&configModifier{
+	// point the recovered config at the proxy taking over as primary
+	config, errN := p.modifyConfig(&configModifier{
 		pre: func(_ *configModifier, clone *globalConfig) (bool, error) {
 			clone.Proxy.PrimaryURL = p.si.URL(cmn.NetIntraControl)
 			clone.Version++
@@ -1263,7 +1405,7 @@ func (p *proxy) regpoolSmap(before, after *cluMeta, forcePrimaryChange bool) *sm
 		cos.ExitLog(errN)
 	}
 	after.Config = config
-	return after.Smap
+	return false
 }
 
 func _updSnode(smap *smapX, nsi *meta.Snode, cloned bool, weight int64) (*smapX, bool) {

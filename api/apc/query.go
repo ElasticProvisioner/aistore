@@ -238,6 +238,7 @@ const (
 	QparamRebStatus        = "rbs" // true: get detailed rebalancing status
 	QparamRebData          = "rbd" // true: get EC rebalance data (pulling data if push way fails)
 	QparamOWT              = "owt" // object write transaction enum { OwtPut, ..., OwtGet* }
+	QparamPageBytes        = "pgb" // byte limit of a target's NBI page (owner proxy => target)
 
 	//
 	// internal health protocol: bootstrap, elections, and peer discovery
@@ -280,8 +281,9 @@ const (
 // public node-level relays: see revPubWhat in ais/prxrev.go
 const (
 	// cluster metadata
-	WhatSmap = "smap"
-	WhatBMD  = "bmd"
+	WhatSoftVersion = "soft_version" // cluster: node software versions (primary)
+	WhatSmap        = "smap"
+	WhatBMD         = "bmd"
 
 	// config
 	WhatNodeConfig    = "config"         // query specific node for (cluster config + overrides, local config)

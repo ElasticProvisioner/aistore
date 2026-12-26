@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	ratomic "sync/atomic"
 	"syscall"
 	"time"
 
@@ -53,9 +54,9 @@ type (
 	// proxy runner
 	primary struct {
 		reg struct {
-			pool         nodeRegPool // bootstrap (see ais/earlystart)
-			nodeVersions sync.Map    // observed node versions (node ID => version string); an absent entry is unknown
-			mpl          sync.RWMutex
+			pool     nodeRegPool               // bootstrap (see ais/earlystart)
+			softVers ratomic.Pointer[sync.Map] // node ID => *nodeReport, nil once all run our version
+			mpl      sync.RWMutex
 		}
 
 		wver          atomic.Int64 // startup weights: 0 - not involved, -1 - pending, otherwise reconciled Smap version
@@ -95,7 +96,10 @@ type (
 )
 
 // interface guard
-var _ cos.Runner = (*proxy)(nil)
+var (
+	_ cos.Runner = (*proxy)(nil)
+	_ joiner     = (*proxy)(nil)
+)
 
 func (*proxy) Name() string { return apc.Proxy } // as cos.Runner
 
@@ -108,6 +112,7 @@ func (p *proxy) iniPrimaryState() {
 	if p.prim == nil {
 		p.prim = &primary{}
 	}
+	p.prim.reg.softVers.Store(&sync.Map{}) // new term, no observations
 }
 
 func (p *proxy) init(config *cmn.Config) {
@@ -372,36 +377,18 @@ func (p *proxy) joinCluster(action string, primaryURLs ...string) (status int, e
 	return
 }
 
-// apart from minor, albeit subtle, differences between `t.joinCluster` vs `p.joinCluster`
-// this method is otherwise identical to t.gojoin (TODO: unify)
 func (p *proxy) gojoin(config *cmn.Config) {
-	var (
-		smap      = p.owner.smap.get()
-		pub, ctrl string
-	)
-	if smap.Primary != nil && smap.Version > 0 {
-		pub = smap.Primary.URL(cmn.NetPublic)
-		ctrl = smap.Primary.URL(cmn.NetIntraControl)
-	}
-	nsti := p.pollClusterStarted(config, smap.Primary)
+	poll := newStartupPoll(&p.htrun, p, config)
+	poll.run()
 	if nlog.Stopping() {
 		return
-	}
-
-	if nsti != nil {
-		// (primary changed)
-		pub, ctrl = nsti.Smap.Primary.PubURL, nsti.Smap.Primary.CtrlURL
-		if status, err := p.joinCluster(apc.ActSelfJoinProxy, ctrl, pub); err != nil {
-			nlog.Errorf(fmtFailedRejoin, p, err, status)
-			return
-		}
 	}
 
 	// normally, immediately return with "is ready";
 	// otherwise, handle: (not present in cluster map | net-info changed)
 	i, sleep, total := 2, config.Timeout.MaxKeepalive.D(), config.Timeout.MaxHostBusy.D()
 	for total >= 0 {
-		smap = p.owner.smap.get()
+		smap := p.owner.smap.get()
 		si := smap.GetNode(p.SID())
 		if si == nil {
 			nlog.Errorf(fmtSelfNotPresent, p, smap.StringEx())
@@ -423,7 +410,8 @@ func (p *proxy) gojoin(config *cmn.Config) {
 		i++
 		total -= sleep
 		smap = p.owner.smap.get()
-		if ctrl == "" && smap.Primary != nil && smap.Version > 0 {
+		var pub, ctrl string
+		if smap.Primary != nil && smap.Version > 0 {
 			pub = smap.Primary.URL(cmn.NetPublic)
 			ctrl = smap.Primary.URL(cmn.NetIntraControl)
 		}
@@ -1384,208 +1372,6 @@ func (p *proxy) syncNewICOwners(smap, newSmap *smapX) {
 			}(psi)
 		}
 	}
-}
-
-// +gen:endpoint GET /v1/health[apc.QparamHealthReadiness=bool,apc.QparamPrimaryReadyReb=bool]
-// probe liveness, external readiness, or primary rebalance readiness
-func (p *proxy) healthHandler(w http.ResponseWriter, r *http.Request) {
-	if !p.NodeStarted() {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-
-	p.uptime2hdr(w.Header())
-
-	var (
-		checkRebalance   bool
-		wantNodeState    bool
-		requirePrimary   bool // responder role, independent of startup
-		startupReadiness bool // internal startup probe (see pollClusterStarted)
-		senderID         string
-	)
-	// 1. parse
-	if r.URL.RawQuery != "" {
-		query := r.URL.Query()
-		checkRebalance = cos.IsParseBool(query.Get(apc.QparamPrimaryReadyReb))
-
-		// internal bootstrap, election, and discovery protocol
-		// (_not_ public probe options)
-		var (
-			nodeState  = cos.IsParseBool(query.Get(apc.QparamClusterInfo))
-			primaryCii = cos.IsParseBool(query.Get(apc.QparamPrimaryCii))
-			askPrimary = cos.IsParseBool(query.Get(apc.QparamAskPrimary))
-		)
-
-		// validate: primary node-state is shorthand and cannot combine with the two it composes
-		if primaryCii && (nodeState || askPrimary) {
-			err := fmt.Errorf("invalid query: %q implies (%q + %q); the explicit form must not be combined",
-				apc.QparamPrimaryCii, apc.QparamClusterInfo, apc.QparamAskPrimary)
-			p.writeErr(w, r, err)
-			return
-		}
-		// validate: node-state and rebalance readiness are mutually exclusive
-		if checkRebalance && (nodeState || primaryCii) {
-			err := fmt.Errorf("invalid query: %q cannot be combined with %q or %q",
-				apc.QparamPrimaryReadyReb, apc.QparamClusterInfo, apc.QparamPrimaryCii)
-			p.writeErr(w, r, err)
-			return
-		}
-
-		wantNodeState = nodeState || primaryCii
-
-		// internal health protocol
-		requirePrimary = askPrimary || primaryCii
-		startupReadiness = requirePrimary && cos.IsParseBool(query.Get(apc.QparamHealthReadiness))
-	}
-
-	var admitted bool
-
-	// 2. ordinary liveness/readiness probe
-	if !checkRebalance && !wantNodeState {
-		plainPing := !requirePrimary
-		if responded := p._health(w, r, plainPing); responded {
-			return
-		}
-		// arrived via intra-control and checkIntra passed
-		admitted = true
-	}
-	// rebalance readiness is public, but requires admission when received via intra-control
-	smap := p.owner.smap.get()
-	if checkRebalance && _reqNet(r) == reqNetCtrl {
-		if ecode, err := p.checkIntra(r, smap, false /*only primary*/); err != nil {
-			p.writeErr(w, r, err, ecode)
-			return
-		}
-		admitted = true
-	}
-
-	// 3. node-state from any node (no Smap validation required without a primary role requirement)
-	if wantNodeState && !requirePrimary && !checkRebalance {
-		nsti := &cos.NodeStateInfo{}
-		p.fillNsti(nsti)
-		p.writeJSON(w, r, nsti, "cluster-info")
-		return
-	}
-
-	if err := smap.validate(); err != nil {
-		if !p.ClusterStarted() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		} else {
-			p.writeErr(w, r, err, http.StatusServiceUnavailable)
-		}
-		return
-	}
-
-	senderID = r.Header.Get(apc.HdrSenderID)
-	if senderID != "" && smap.GetProxy(senderID) != nil && admitted {
-		p.keepalive.heardFrom(senderID)
-	}
-
-	// 4. non-primary
-	if !smap.isPrimary(p.si) {
-		if !p.ClusterStarted() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		if requirePrimary {
-			p.writeErrf(w, r, "%s (non-primary): misdirected health-of-primary request from %q, %s",
-				p, senderID, smap.StringEx())
-			return
-		}
-		if checkRebalance {
-			// readiness question, forward to actual primary
-			if !p.forwardCP(w, r, nil /*msg*/, "health(prr)") {
-				// (unlikely)
-				p.writeErrMsg(w, r, "failing to forward health(prr) => primary", http.StatusServiceUnavailable)
-			}
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	// 5. primary
-	if startupReadiness && smap.GetNode(senderID) != nil && !p.weightsReady(smap, r.Header.Get(apc.HdrSenderSmapVer)) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	// 5.1. primary ready to rebalance
-	if checkRebalance {
-		if err := p.pready(smap, true); err != nil {
-			if cmn.Rom.V(5, cos.ModAIS) {
-				p.writeErr(w, r, err, http.StatusServiceUnavailable)
-			} else {
-				p.writeErr(w, r, err, http.StatusServiceUnavailable, Silent)
-			}
-			return
-		}
-	}
-	// 5.2. primary to provide its own NodeStateInfo
-	if wantNodeState {
-		nsti := &cos.NodeStateInfo{}
-		p.fillNsti(nsti)
-		p.writeJSON(w, r, nsti, "cluster-info")
-		return
-	}
-
-	w.WriteHeader(http.StatusOK)
-}
-
-// startup readiness when placement weights are involved (otherwise, a no-op):
-// - pending: wait for the primary to reconcile weights
-// - reconciled: wait for the starting node to hold the reconciled Smap (or newer)
-func (p *proxy) weightsReady(smap *smapX, senderSmapVer string) bool {
-	wver := p.primary().wver.Load()
-	if wver == 0 && !smap.IsWeighted() {
-		return true
-	}
-	if wver <= 0 {
-		if !p.ClusterStarted() {
-			return false // pending
-		}
-		// may have been reconciled in the meantime; otherwise, not reconciled by this primary (e.g., elected later)
-		if wver = p.primary().wver.Load(); wver <= 0 {
-			return true
-		}
-	}
-	v, err := strconv.ParseInt(senderSmapVer, 10, 64)
-	return err == nil && v >= wver
-}
-
-func (p *proxy) _health(w http.ResponseWriter, r *http.Request, plainPing bool) bool {
-	if _reqNet(r) == reqNetCtrl {
-		if ecode, err := p.checkIntra(r, nil /*smap*/, false /*only primary*/); err != nil {
-			if plainPing {
-				if cmn.Rom.V(4, cos.ModAIS) {
-					nlog.Warningln("[health]", p.String(), "rejected intra-control request:", err)
-				}
-				w.WriteHeader(http.StatusOK) // liveness only
-			} else {
-				p.writeErr(w, r, err, ecode)
-			}
-			return true
-		}
-		return false
-	}
-
-	// substring match to avoid ParseQuery alloc on fast path
-	// (the apc constant includes "=true")
-	isReadiness := strings.Contains(r.URL.RawQuery, apc.QparamHealthReady)
-	if cmn.Rom.V(5, cos.ModKalive) {
-		nlog.Infoln(p.String(), "external health-probe:", r.RemoteAddr, isReadiness, "[", r.URL.RawQuery, "]")
-	}
-
-	if !isReadiness {
-		w.WriteHeader(http.StatusOK)
-		return true
-	}
-
-	if p.isReady() {
-		w.WriteHeader(http.StatusOK)
-	} else {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}
-	return true
 }
 
 // +gen:endpoint PUT /v1/buckets/{bucket-name}[apc.QparamProvider=string,apc.QparamNamespace=string] \
@@ -2913,7 +2699,10 @@ func (p *proxy) _prfStarted(res *callResult, action, phase string) error {
 	if res.err != nil {
 		return res.errorf("%s failed to %q [%s]", res.si, action, phase)
 	}
-	return p.checkPeerVer(res, action)
+	if ver := res.header.Get(apc.HdrNodeVersion); ver != cmn.VersionAIStore {
+		return &errNodeVersDiffer{si: p.si, action: action, differ: []string{_verTag(res.si, ver)}}
+	}
+	return nil
 }
 
 func (p *proxy) _prfAbort(xid string, smap *smapX, active meta.Nodes, cause error) {
@@ -3040,7 +2829,7 @@ func (p *proxy) handlePendingRenamedLB(r *http.Request, renamedBucket string) (i
 		bcks:  []*meta.Bck{bck},
 		wait:  true,
 	}
-	_, err = p.owner.bmd.modify(ctx)
+	_, err = p.modifyBMD(ctx)
 	return 0, err
 }
 
@@ -3059,6 +2848,7 @@ func renamedLB(s string) (*meta.Bck, error) {
 	return bck, nil
 }
 
+// on the first rename notification, remove the old bucket name from the BMD
 func (p *proxy) bmodPostMv(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bck            = ctx.bcks[0]
@@ -3323,14 +3113,14 @@ func (p *proxy) httpdaepost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *proxy) ensureConfigURLs() (config *globalConfig, err error) {
-	config, err = p.owner.config.modify(&configModifier{pre: p._configURLs})
+	config, err = p.modifyConfig(&configModifier{pre: p._configURLs})
 	if err != nil {
 		err = cmn.NewErrFailedTo(p, "update config (primary, original, discovery) URLs", config, err)
 	}
 	return config, err
 }
 
-// using cmn.NetIntraControl network for all three: PrimaryURL, OriginalURL, and DiscoveryURL
+// after a primary or IC change, update primary, original and discovery URLs (intra-control)
 func (p *proxy) _configURLs(_ *configModifier, clone *globalConfig) (updated bool, _ error) {
 	smap := p.owner.smap.get()
 	debug.AssertFunc(func() bool { return smap.isPrimary(p.si) })

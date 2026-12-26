@@ -88,6 +88,20 @@ func omittableNames(c *ClusterConfig) []string {
 	return names
 }
 
+//
+// versions -----------------------------------------------------------------
+//
+
+// remove obsolete node compatibility checks when raising MinVerNodeJoin
+// - CLI and persisted metadata may still need the release constant
+func TestMinVerNodeJoin(t *testing.T) {
+	for _, ver := range []string{Ver5_1, Ver5_2, Ver5_3} {
+		if cos.VersionAtLeast(MinVerNodeJoin, ver) {
+			t.Errorf("MinVerNodeJoin is %s: remove pre-%s node compatibility checks", MinVerNodeJoin, ver)
+		}
+	}
+}
+
 // Guards against:
 //   - an expected section losing its defaultOmittable implementation;
 //   - the omittable set changing without the corresponding compatibility review
@@ -594,6 +608,27 @@ func TestReadAllNBoundedPrealloc(t *testing.T) {
 		if !errors.Is(err, io.ErrUnexpectedEOF) || string(body) != "x" {
 			t.Fatalf("expected (%q, %v), got (%q, %v)", "x", io.ErrUnexpectedEOF, body, err)
 		}
+	}
+}
+
+// HEAD may report the corresponding GET length even on error
+func TestCheckRespHead(t *testing.T) {
+	const path = "/LICENSE"
+	resp := &http.Response{
+		StatusCode:    http.StatusNotFound,
+		Header:        make(http.Header),
+		ContentLength: 470,
+		Body:          http.NoBody,
+	}
+	herr := AsErrHTTP(CheckResp(resp, http.MethodHead, path))
+	if herr == nil || herr.Status != resp.StatusCode || herr.Method != http.MethodHead || herr.URLPath != path {
+		t.Fatalf("unexpected HEAD error: %+v", herr)
+	}
+
+	resp.Header.Set(apc.HdrError, "missing object")
+	herr = AsErrHTTP(CheckResp(resp, http.MethodHead, path))
+	if herr == nil || herr.Message != "missing object" || herr.Status != resp.StatusCode {
+		t.Fatalf("expected error from header, got %+v", herr)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path"
 	"strconv"
+	"sync"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -54,8 +55,9 @@ type clupost struct {
 	joined *smapX      // Smap that joinStartup modified under lock (to log outside)
 	osi    *meta.Snode // node with the same ID that nsi replaced (see putNode)
 
-	regReq cluMeta
-	body   []byte // exact request bytes retained for admission authentication
+	restored *smapX // higher software level learned on self-join
+	regReq   cluMeta
+	body     []byte // exact request bytes retained for admission authentication
 
 	apiOp  string // handler path: version check, dispatch response, admission mode
 	action string // cluster action message (apc.ActMsg) semantics
@@ -157,6 +159,10 @@ func (p *proxy) httpclupost(w http.ResponseWriter, r *http.Request, isPub bool) 
 		primary.reg.mpl.Unlock()
 	}
 	p.owner.smap.mu.Unlock()
+	if c.restored != nil {
+		msg := p.newAmsgStr("restore cluster software level", nil)
+		_ = p.metasyncer.sync(revsPair{c.restored, msg})
+	}
 	if c.joined != nil {
 		_logPutNode(c.nsi, c.osi, c.joined, false /*silent*/)
 	}
@@ -218,24 +224,77 @@ func (p *proxy) fastKaliveRsp(w http.ResponseWriter, r *http.Request, smap *smap
 }
 
 // fast keepalive: check and record the sender's version
-// - pre-5.2 senders omit the header: accept unless placement is in use (slow path then rejects)
+// - pre-5.2 senders omit the header: obtain their version via slow keepalive once
 func (p *proxy) fastKaliveVer(r *http.Request, si *meta.Snode, smap *smapX) bool {
 	ver := r.Header.Get(apc.HdrNodeVersion)
-
-	// fast path
-	if ver == cmn.VersionAIStore && p.primary().nodeVer(si.ID()) == ver {
-		return true // same as primary and already recorded (via sync.Map)
+	pr := p.primary()
+	versions := pr.reg.softVers.Load()
+	if versions == nil {
+		return ver == cmn.VersionAIStore // any change requires admission
 	}
-
-	// slow (and unlikely) path
+	if smap.SoftVersion != "" && (ver == "" || ver != si.SoftVersion) {
+		return false // refresh the Smap via slow keepalive
+	}
+	var known string
 	if ver == "" {
-		return !placementInUse(smap, p.owner.bmd.get())
+		known = pr.nodeVer(si) // legacy sender, no fresh report
+	} else if v, ok := versions.Load(si.ID()); ok {
+		known = v.(*nodeReport).ver
 	}
+	if known == cmn.VersionAIStore && ver == known {
+		return true
+	}
+	if ver == "" && known != "" && !cos.VersionAtLeast(known, cmn.Ver5_2) {
+		minVer, _ := p.joinReq(smap, p.owner.bmd.get())
+		return cos.VersionAtLeast(known, minVer)
+	}
+
+	switch {
+	case ver == known:
+	case known == "":
+		// first report in this term: publication and cleanup recheck under the Smap lock
+		// and treat a missing report as blocking
+		if !noteFirstKaliveVer(versions, si, ver) {
+			return false
+		}
+	default:
+		// serialize changed reports with admission and promotion
+		p.owner.smap.mu.Lock()
+		defer p.owner.smap.mu.Unlock()
+		if p.owner.smap.get() != smap || !smap.isPrimary(p.si) {
+			return false
+		}
+		if !p.noteKaliveVer(versions, si, ver) {
+			return false
+		}
+	}
+	if smap.SoftVersion != "" {
+		return cos.VersionAtLeast(ver, smap.SoftVersion)
+	}
+	minVer, _ := p.joinReq(smap, p.owner.bmd.get())
+	return cos.VersionAtLeast(ver, minVer)
+}
+
+// use only the observed term's map; a concurrent join or report wins
+func noteFirstKaliveVer(versions *sync.Map, si *meta.Snode, ver string) bool {
 	parsed, ok := cos.ParseVersion(ver)
-	if !ok || enforceVerBoundary(ver) {
+	if !ok || !cos.VersionAtLeast(ver, cmn.MinVerNodeJoin) {
 		return false
 	}
-	if !cos.VersionAtLeast(ver, cmn.MinVerPlacement) && placementInUse(smap, p.owner.bmd.get()) {
+	if v, loaded := versions.LoadOrStore(si.ID(), &nodeReport{ver, si.VerifyingKey}); loaded {
+		return v.(*nodeReport).ver == ver
+	}
+	if ver != cmn.VersionAIStore {
+		_warnNodeVer(si, ver, parsed)
+	}
+	return true
+}
+
+// discard invalid fast keepalive reports and versions below cmn.MinVerNodeJoin
+func (p *proxy) noteKaliveVer(versions *sync.Map, si *meta.Snode, ver string) bool {
+	parsed, ok := cos.ParseVersion(ver)
+	if !ok || !cos.VersionAtLeast(ver, cmn.MinVerNodeJoin) {
+		versions.Delete(si.ID())
 		return false
 	}
 	p.noteNodeVersion(si, ver, parsed)
@@ -335,13 +394,13 @@ func (c *clupost) setActionCheckVer() (stop bool) {
 			c.action = apc.ActAdminJoinTarget
 		}
 	case apc.SelfJoin:
-		if err := c.checkVer(); err != nil {
+		if err := c.checkJoinVer(c.smap, c.bmd); err != nil {
 			c.noteRejectedVer()
 			c.p.writeErr(c.w, c.r, err, http.StatusConflict)
 			return true
 		}
 		debug.AssertFunc(func() bool {
-			return c.nsi.VerifyingKey == nil || cos.VersionAtLeast(c.nversStr, cmn.MinVerIntraClusterAuth)
+			return c.nsi.VerifyingKey == nil || cos.VersionAtLeast(c.nversStr, cmn.Ver5_1)
 		})
 
 		if c.nsi.IsProxy() {
@@ -379,6 +438,9 @@ func (c *clupost) validate() (stop bool) {
 	if c.nversStr != "" {
 		nversParsed, ok := cos.ParseVersion(c.nversStr)
 		if !ok {
+			if c.apiOp != apc.AdminJoin { // admin caller's header is not a peer report
+				c.noteRejectedVer()
+			}
 			p.writeErrf(w, r, "%s joining %s: failed to parse '%s=%s'", p, c.nsi, apc.HdrNodeVersion, c.nversStr)
 			return true
 		}
@@ -609,7 +671,14 @@ func (c *clupost) dispatchSelfJoin(update bool) {
 // - no Smap: the node accepts metasync from any primary until cluster startup (see checkIntra)
 func (c *clupost) rejoinSmap() *smapX {
 	saved, current := c.regReq.Smap, c.smap
-	if saved == nil || !c.p.ClusterStarted() || current.GetNode(c.nsi.ID()) == nil {
+	if saved == nil || !c.p.ClusterStarted() {
+		return nil
+	}
+	if saved.UUID == current.UUID && saved.Version > current.Version {
+		nlog.Warningf("%s: self-joining %s has Smap v%d, newer than local %s - may reject metasync as a downgrade",
+			c.p, c.nsi.StringEx(), saved.Version, current.StringEx())
+	}
+	if current.GetNode(c.nsi.ID()) == nil {
 		return nil
 	}
 
@@ -659,6 +728,7 @@ func (c *clupost) fastRejoin(md *cluMeta) (*smapModifier, *smapX) {
 	}
 	if reason == "" {
 		if clone, err = owner.prepost(ctx); err == nil {
+			c.noteVersion()
 			md.RMD.doneSmapVer.Store(clone.Version) // still covered: same placement
 		}
 	}
@@ -759,11 +829,11 @@ func (c *clupost) adminJoinHandshake() (int, error) {
 		}
 	} else {
 		c.nversStr = res.header.Get(apc.HdrNodeVersion) // peer version (not the admin caller's)
-		if err = c.checkVer(); err != nil {
+		if err = c.checkJoinVer(c.smap, c.bmd); err != nil {
 			c.noteRejectedVer()
 			status = http.StatusConflict
 		} else {
-			c.nversParsed, _ = cos.ParseVersion(c.nversStr) // validated by checkNodeVer
+			c.nversParsed, _ = cos.ParseVersion(c.nversStr) // validated by checkJoinVer
 		}
 	}
 	freeCargs(cargs)
@@ -810,13 +880,10 @@ func (c *clupost) kalive(osi *meta.Snode) (bool, error) {
 	}
 
 	debug.Func(func() {
-		if !_newVerifyingKey(osi.VerifyingKey, nsi.VerifyingKey) {
-			return
+		if _newVerifyingKey(osi.VerifyingKey, nsi.VerifyingKey) {
+			// self-join accepted but Smap not updated yet (see dispatchSelfJoin)
+			nlog.Warningln(p.String(), "keepalive from", nsi.StringEx(), "- new incarnation, not yet in", c.smap.StringEx())
 		}
-		ofp, _ := cos.NodeVerifyingKeyFingerprint(osi.VerifyingKey)
-		nfp, _ := cos.NodeVerifyingKeyFingerprint(nsi.VerifyingKey)
-		debug.Assertf(false, "not expecting verifying key change: %s(flags %s, fp %q) => %s(flags %s, fp %q)",
-			osi.StringEx(), osi.Fl2S(), ofp, nsi.StringEx(), nsi.Fl2S(), nfp)
 	})
 
 	p.keepalive.heardFrom(nsi.ID())
@@ -824,7 +891,7 @@ func (c *clupost) kalive(osi *meta.Snode) (bool, error) {
 }
 
 func (c *clupost) rejectKalive(err error) error {
-	if cos.VersionAtLeast(c.nversStr, cmn.MinVerKaliveReject) { // introduced isErrKaliveRejected
+	if cos.VersionAtLeast(c.nversStr, cmn.Ver5_2) { // introduced isErrKaliveRejected
 		return err
 	}
 	// pre-5.2 nodes - log instead
@@ -869,13 +936,19 @@ func (c *clupost) joinKalive() (msync, added bool, err error) {
 	if !c.config.Rebalance.Enabled {
 		c.regReq.Flags = c.regReq.Flags.Clear(rebMarkerFlags)
 	}
-	if osi != nil {
-		if osi.Type() != c.nsi.Type() {
-			err := fmt.Errorf("unexpected node type: osi=%s, nsi=%s, %s (%t)",
-				osi.StringEx(), c.nsi.StringEx(), c.smap.StringEx(), c.apiOp == apc.Keepalive)
-			debug.AssertNoErr(err)
+	if osi != nil && osi.Type() != c.nsi.Type() {
+		err := fmt.Errorf("unexpected node type: osi=%s, nsi=%s, %s (%t)",
+			osi.StringEx(), c.nsi.StringEx(), c.smap.StringEx(), c.apiOp == apc.Keepalive)
+		debug.AssertNoErr(err)
+		return false, false, err
+	}
+	if saved := c.regReq.Smap; c.apiOp == apc.SelfJoin && saved != nil && saved.higherSoftVersion(c.smap) {
+		if err := c.restoreSoftVersion(); err != nil {
 			return false, false, err
 		}
+		osi = c.smap.GetNode(c.nsi.ID())
+	}
+	if osi != nil {
 		switch {
 		case c.apiOp == apc.Keepalive:
 			msync, err = c.kalive(osi)
@@ -894,6 +967,12 @@ func (c *clupost) joinKalive() (msync, added bool, err error) {
 		default:
 			msync = c.rereg(osi)
 		}
+		if !msync && c.smap.SoftVersion != "" && osi.SoftVersion != c.nversStr {
+			msync = true
+			if cmn.Rom.V(4, cos.ModAIS) {
+				nlog.Infof("%s: updating %s software version %q => %q", p, osi.StringEx(), osi.SoftVersion, c.nversStr)
+			}
+		}
 		if !msync {
 			c.noteVersion()
 			c.setVerHdr()
@@ -906,7 +985,7 @@ func (c *clupost) joinKalive() (msync, added bool, err error) {
 	if c.apiOp == apc.Keepalive {
 		// self-join and admin-join already checked via handshake
 		if _, err := c.smap.IsDupNet(c.nsi); err != nil {
-			if cos.VersionAtLeast(c.nversStr, cmn.MinVerKaliveReject) { // introduced isErrKaliveRejected
+			if cos.VersionAtLeast(c.nversStr, cmn.Ver5_2) { // introduced isErrKaliveRejected
 				return false, false, fmt.Errorf("%w: %v", errKaliveRejected, err)
 			}
 			return false, false, errors.New(p.String() + ": " + err.Error()) // pre-5.2
@@ -918,7 +997,6 @@ func (c *clupost) joinKalive() (msync, added bool, err error) {
 		c.noteVersion()
 		return false, true, nil
 	}
-	c.noteVersion()
 	return true, false, nil
 }
 
@@ -944,7 +1022,7 @@ func (c *clupost) admit(osi *meta.Snode) error {
 		}
 	}
 
-	if err := c.checkVer(); err != nil {
+	if err := c.checkJoinVer(c.smap, c.bmd); err != nil {
 		c.noteRejectedVer()
 		return cmn.NewErrHTTP(c.r, err, http.StatusConflict)
 	}
@@ -999,13 +1077,10 @@ func (c *clupost) placementWeight(smap *smapX) (int64, error) {
 	return w, nil
 }
 
-// reuse admission while its Smap and BMD are current
-func (c *clupost) recheckJoinPlacement(smap *smapX) error {
+// config may change even when the admitted Smap and BMD are still current
+func (c *clupost) recheckJoin(smap *smapX) error {
 	bmd := c.p.owner.bmd.get()
-	if smap == c.smap && bmd == c.bmd {
-		return nil
-	}
-	if err := c.checkJoinPlacement(smap, bmd); err != nil {
+	if err := c.checkJoinVer(smap, bmd); err != nil {
 		return cmn.NewErrHTTP(nil, err, http.StatusConflict)
 	}
 	if smap != c.smap {
@@ -1027,30 +1102,42 @@ func (c *clupost) recheckJoinPlacement(smap *smapX) error {
 	return nil
 }
 
-// joining node => primary: version boundary and placement
-func (c *clupost) checkVer() error {
-	if err := checkNodeVer(c.p.String(), c.nsi.StringEx(), c.nversStr); err != nil {
-		return err
-	}
-	if err := c.checkJoinPlacement(c.smap, c.bmd); err != nil {
-		return err
-	}
-	return c.checkJoinBackendOnDemand()
-}
-
-// record the version of an existing member that fails checkVer (see checkSameVersion, startupWeights)
+// record the version of an existing member that fails checkJoinVer (see checkMembersVer, startupWeights)
 func (c *clupost) noteRejectedVer() {
-	if c.nversStr == "" || c.smap.GetNode(c.nsi.ID()) == nil {
+	osi := c.smap.GetNode(c.nsi.ID())
+	if osi == nil || !osi.SameIncarnation(c.nsi) {
 		return
 	}
-	if parsed, ok := cos.ParseVersion(c.nversStr); ok && !enforceVerBoundary(c.nversStr) {
+	if parsed, ok := cos.ParseVersion(c.nversStr); ok && cos.VersionAtLeast(c.nversStr, cmn.MinVerNodeJoin) {
 		c.p.noteNodeVersion(c.nsi, c.nversStr, parsed)
+	} else if versions := c.p.primary().reg.softVers.Load(); versions != nil {
+		versions.Delete(c.nsi.ID())
 	}
 }
 
-// record version of an accepted join or slow keepalive
+// accepted join or slow keepalive, under the Smap lock
 func (c *clupost) noteVersion() {
+	if c.nversStr != cmn.VersionAIStore {
+		pr := c.p.primary()
+		if pr.reg.softVers.Load() == nil {
+			pr.reg.softVers.Store(&sync.Map{})
+			c.p.regSoftVersionHK()
+		}
+	}
 	c.p.noteNodeVersion(c.nsi, c.nversStr, c.nversParsed)
+}
+
+// only the primary assigns the wire field, using the admitted version
+func (c *clupost) putNode(clone *smapX) *meta.Snode {
+	c.nsi.SoftVersion = ""
+	if clone.SoftVersion != "" {
+		c.nsi.SoftVersion = c.nversStr
+	}
+	old := clone.putNode(c.nsi, c.flags)
+	if c.joinWeight > 0 {
+		c.nsi.SetPlacementWeight(c.joinWeight)
+	}
+	return old
 }
 
 // under Smap lock
@@ -1058,10 +1145,7 @@ func (c *clupost) joinStartup(started bool) {
 	p := c.p
 	clone := c.smap.clone()
 	// TODO [feature]: updated *nsi contents (e.g., different network) may not "survive" earlystart merge
-	c.osi = clone.putNode(c.nsi, c.flags)
-	if c.joinWeight > 0 {
-		c.nsi.SetPlacementWeight(c.joinWeight)
-	}
+	c.osi = c.putNode(clone)
 	c.joined = clone
 	p.owner.smap.put(clone)
 
@@ -1086,7 +1170,7 @@ func (c *clupost) earlyJoinGFN(ctx *smapModifier) error {
 		}
 		return err
 	}
-	if err := c.recheckJoinPlacement(smap); err != nil {
+	if err := c.recheckJoin(smap); err != nil {
 		return err
 	}
 	if !mustRebalanceJoin(ctx, smap, c.joinWeight) {
@@ -1162,29 +1246,25 @@ func (c *clupost) mcastJoined() (string, error) {
 	return "", nil
 }
 
+// recheck admission under the Smap lock before adding or replacing the node
 func (c *clupost) _joinedPre(ctx *smapModifier, clone *smapX) error {
 	p := c.p
 	if !clone.isPrimary(p.si) {
 		return newErrNotPrimary(p.si, clone, fmt.Sprintf("cannot add %s", ctx.nsi))
 	}
-	if err := c.recheckJoinPlacement(ctx.smap); err != nil {
+	if err := c.recheckJoin(ctx.smap); err != nil {
 		return err
 	}
-	if err := c.checkJoinBackendOnDemand(); err != nil {
-		return cmn.NewErrHTTP(nil, err, http.StatusConflict)
-	}
-	ctx.osi = clone.putNode(ctx.nsi, ctx.flags)
-	if c.joinWeight > 0 {
-		ctx.nsi.SetPlacementWeight(c.joinWeight)
-	}
+	ctx.osi = c.putNode(clone)
 	if ctx.nsi.IsProxy() {
 		clone.staffIC()
 	}
 	return nil
 }
 
-// allocate the join-triggered RMD under the Smap lock
+// after saving the Smap, record the node version and prepare any join-triggered RMD under the same lock
 func (c *clupost) _joinedPost(ctx *smapModifier, clone *smapX) {
+	c.noteVersion()
 	p := c.p
 	if ctx.nsi.IsProxy() {
 		return
@@ -1213,6 +1293,7 @@ func (c *clupost) _joinedPost(ctx *smapModifier, clone *smapX) {
 	_rebPost(ctx, clone)
 }
 
+// after a join or rejoin, send cluster metadata to the new member and update its peers
 func (c *clupost) _joinedFinal(ctx *smapModifier, clone *smapX) {
 	p := c.p
 	_logPutNode(ctx.nsi, ctx.osi, clone, true /*silent*/)

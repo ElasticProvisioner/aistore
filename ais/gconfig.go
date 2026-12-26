@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -29,8 +30,9 @@ type (
 		cmn.ClusterConfig
 	}
 	configOwner struct {
-		globalFpath string
-		immSize     int64
+		globalFpath    string
+		immSize        int64
+		diskRLOnDemand atomic.Bool // persisted global config, before daemon overrides
 		sync.Mutex
 	}
 
@@ -44,6 +46,7 @@ type (
 		query     url.Values
 		hdr       http.Header
 		wait      bool
+		lockSmap  bool // serialize the version check and config update with joins
 	}
 )
 
@@ -109,9 +112,23 @@ func (config *globalConfig) _loadPlain(fpath string) error {
 // configOwner //
 /////////////////
 
+func rlBackendOnDemand(rl *cmn.RateLimitConf) bool {
+	return rl != nil && rl.Backend.OnDemand
+}
+
+// nil if omitted, false to disable on-demand rate limiting
+func rlBackendOnDemandUpdate(update *cmn.ConfigToSet) *bool {
+	if rl := update.RateLimit; rl != nil && rl.Backend != nil {
+		return rl.Backend.OnDemand
+	}
+	return nil
+}
+
 func newConfigOwner(config *cmn.Config) (co *configOwner) {
 	co = &configOwner{}
 	co.globalFpath = filepath.Join(config.ConfigDir, fname.GlobalConfig)
+	saved, err := co.get()
+	co.diskRLOnDemand.Store(err != nil || (saved != nil && rlBackendOnDemand(saved.RateLimit)))
 	return
 }
 
@@ -156,13 +173,13 @@ func (co *configOwner) _runPre(ctx *configModifier) (clone *globalConfig, err er
 		return nil, err
 	}
 
+	clone.Version++
+	clone.LastUpdated = time.Now().String()
 	ctx.oldConfig = cmn.GCO.Get()
 	if err := cmn.GCO.Update(&clone.ClusterConfig); err != nil {
 		return nil, err
 	}
 
-	clone.Version++
-	clone.LastUpdated = time.Now().String()
 	clone._sgl = clone._encode(co.immSize)
 	co.immSize = max(co.immSize, clone._sgl.Len())
 	if err = co.persist(clone, nil); err != nil {
@@ -173,11 +190,18 @@ func (co *configOwner) _runPre(ctx *configModifier) (clone *globalConfig, err er
 	return clone, nil
 }
 
-// Update the global config on primary proxy.
-func (co *configOwner) modify(ctx *configModifier) (config *globalConfig, err error) {
+// lock order: Smap -> config; release before metasync
+func (p *proxy) modifyConfig(ctx *configModifier) (config *globalConfig, err error) {
+	co := p.owner.config
+	if ctx.lockSmap {
+		p.owner.smap.mu.Lock()
+	}
 	co.Lock()
 	config, err = co._runPre(ctx)
 	co.Unlock()
+	if ctx.lockSmap {
+		p.owner.smap.mu.Unlock()
+	}
 	if err != nil || config == nil {
 		return config, err
 	}
@@ -187,7 +211,12 @@ func (co *configOwner) modify(ctx *configModifier) (config *globalConfig, err er
 	return config, nil
 }
 
-func (co *configOwner) persist(clone *globalConfig, payload msPayload) error {
+func (co *configOwner) persist(clone *globalConfig, payload msPayload) (err error) {
+	defer func() {
+		if err == nil {
+			co.diskRLOnDemand.Store(rlBackendOnDemand(clone.RateLimit))
+		}
+	}()
 	if co.persistBytes(payload, co.globalFpath) {
 		return nil
 	}

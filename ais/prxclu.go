@@ -92,6 +92,16 @@ func (p *proxy) httpcluget(w http.ResponseWriter, r *http.Request, isPub bool) {
 		p.xquery(w, r, what, query)
 	case apc.WhatAllRunningXacts:
 		p.xgetRunning(w, r, what, query)
+	case apc.WhatSoftVersion:
+		if p.forwardCP(w, r, nil, what) {
+			return
+		}
+		smap := p.owner.smap.get()
+		if !smap.isPrimary(p.si) {
+			p.writeErr(w, r, newErrNotPrimary(p.si, smap, what))
+			return
+		}
+		p.writeJSON(w, r, p.softVersions(smap), what)
 	case apc.WhatNodeStats:
 		p.qcluStats(w, r, what, query)
 	case apc.WhatSysInfo:
@@ -408,6 +418,7 @@ func _rawResWithTimeout(results sliceResults) (cos.JSONRawMsgs, error, bool /*ti
 // - set-primary
 // +gen:endpoint PUT /v1/cluster[apc.QparamTransient=bool] \
 // action=[apc.ActSetPlacementWeights=apc.ActValPlacementWeights|\
+// apc.ActSetSoftVersion=apc.ActMsg|\
 // apc.ActSetConfig=cmn.ConfigToSet|\
 // apc.ActResetConfig=apc.ActMsg|\
 // apc.ActRotateLogs=apc.ActMsg|\
@@ -476,6 +487,12 @@ func (p *proxy) cluputMsg(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch msg.Action {
+	case apc.ActSetSoftVersion:
+		if msg.Name != "" || msg.Value != nil {
+			p.writeErrf(w, r, "%s takes no arguments", msg.Action)
+			return
+		}
+		p.forceSoftVersion(w, r)
 	case apc.ActSetPlacementWeights:
 		p.setPlacementWeights(w, r, msg)
 	case apc.ActSetConfig:
@@ -587,12 +604,14 @@ func (p *proxy) cluputMsg(w http.ResponseWriter, r *http.Request) {
 
 // +gen:payload apc.ActSetConfig={"action": "set-config", "value": {"timeout": {"send_file_time": "10m"}}}
 func (p *proxy) setCluCfgPersistent(w http.ResponseWriter, r *http.Request, toUpdate *cmn.ConfigToSet, msg *apc.ActMsg) {
+	on := rlBackendOnDemandUpdate(toUpdate)
 	ctx := &configModifier{
-		pre:      _setConfPre,
+		pre:      p._setConfPre,
 		final:    p._syncConfFinal,
 		msg:      msg,
 		toUpdate: toUpdate,
 		wait:     true,
+		lockSmap: on != nil && *on,
 	}
 	config := cmn.GCO.Get()
 
@@ -677,7 +696,7 @@ func (p *proxy) setCluCfgPersistent(w http.ResponseWriter, r *http.Request, toUp
 	}
 
 	// do
-	if _, err := p.owner.config.modify(ctx); err != nil {
+	if _, err := p.modifyConfig(ctx); err != nil {
 		p.writeErr(w, r, err)
 	}
 }
@@ -789,7 +808,15 @@ func (p *proxy) setCluCfgTransient(w http.ResponseWriter, r *http.Request, toUpd
 		p.writeErr(w, r, err) // cmn.ErrUnsupp => 501
 		return
 	}
-
+	msg.Value = toUpdate
+	args := allocBcArgs()
+	defer freeBcArgs(args)
+	args.req = cmn.HreqArgs{
+		Method: http.MethodPut,
+		Path:   apc.URLPathDae.S,
+		Body:   cos.MustMarshal(msg),
+		Query:  url.Values{apc.QparamTransient: []string{"true"}},
+	}
 	co := p.owner.config
 	co.Lock()
 	err := setConfig(toUpdate, true /* transient */)
@@ -799,24 +826,16 @@ func (p *proxy) setCluCfgTransient(w http.ResponseWriter, r *http.Request, toUpd
 		return
 	}
 
-	msg.Value = toUpdate
-	args := allocBcArgs()
-	args.req = cmn.HreqArgs{
-		Method: http.MethodPut,
-		Path:   apc.URLPathDae.S,
-		Body:   cos.MustMarshal(msg),
-		Query:  url.Values{apc.QparamTransient: []string{"true"}},
-	}
 	args.to = core.AllNodes
 	p.bcastAndRespond(w, r, args)
-	freeBcArgs(args)
 }
 
 // Transient (in-memory, not persisted) updates do not go through setCluCfgPersistent
 // and therefore bypass its pre-flight validations. Hence, the limitations that entail:
 // - everything in cmn.ConfigRestartRequired (transient updates to restart-required knobs are meaningless)
-// - `auth` (gated enable-time validation)
+// - `auth` (requires validation when enabled)
 // - `keepalivetracker` (cross-section rule vs timeout.max_keepalive)
+// - `rate_limit.backend.on_demand` (requires a persistent update)
 func _checkTransient(toUpdate *cmn.ConfigToSet) error {
 	const action = "transiently update"
 	switch {
@@ -836,6 +855,8 @@ func _checkTransient(toUpdate *cmn.ConfigToSet) error {
 		return cmn.NewErrUnsupp(action, "timeout.cplane_operation")
 	case toUpdate.Features != nil:
 		return cmn.NewErrUnsupp(action, "config.features")
+	case rlBackendOnDemandUpdate(toUpdate) != nil:
+		return cmn.NewErrUnsupp(action, "config.rate_limit.backend.on_demand")
 	case toUpdate.FSP != nil:
 		return cmn.NewErrUnsupp(action, "fspaths")
 	}
@@ -973,7 +994,7 @@ func (p *proxy) _placementWeightsPre(ctx *smapModifier, clone *smapX) error {
 			ctx.status = http.StatusBadRequest
 			return fmt.Errorf("cannot set placement weights: %s has a single target", clone)
 		}
-		if err := p.checkPlacementVer(ctx.smap, apc.ActSetPlacementWeights); err != nil {
+		if err := p.checkMembersVer(ctx.smap, apc.ActSetPlacementWeights, "" /*same*/, meta.SnodeMaintDecomm); err != nil {
 			ctx.status = http.StatusConflict
 			return err
 		}
@@ -1009,14 +1030,22 @@ func (p *proxy) _placementWeightsPre(ctx *smapModifier, clone *smapX) error {
 	return nil
 }
 
-func _setConfPre(ctx *configModifier, clone *globalConfig) (updated bool, err error) {
-	if err = cmn.CopyProps(ctx.toUpdate, clone, apc.Cluster); err != nil {
-		return
+// persistent set-config checks all members when enabling on-demand rate limiting
+// compare with the saved config since a daemon override may hide the setting
+func (p *proxy) _setConfPre(ctx *configModifier, clone *globalConfig) (bool, error) {
+	wasRLOnDemand := rlBackendOnDemand(clone.RateLimit)
+	if err := cmn.CopyProps(ctx.toUpdate, clone, apc.Cluster); err != nil {
+		return false, err
 	}
-	updated = true
-	return
+	if !wasRLOnDemand && rlBackendOnDemand(clone.RateLimit) {
+		if err := p.checkRLOnDemandVer(p.owner.smap.get(), ctx.msg.Action); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
+// after set-config or remote AIS attach/detach, metasync and refresh remote AIS info as needed
 func (p *proxy) _syncConfFinal(ctx *configModifier, clone *globalConfig) {
 	msg := p.newAmsg(ctx.msg, nil)
 	wg := p.metasyncer.sync(revsPair{clone, msg})
@@ -1293,12 +1322,25 @@ func (p *proxy) pgcInvalidate(action string, bck *meta.Bck, invName string) (err
 }
 
 func (p *proxy) pgcBcast(smap *smapX, body []byte) sliceResults {
+	pr := p.primary()
+	var peers meta.Nodes
+	for id, si := range smap.Pmap {
+		if id == p.SID() || si.InMaintOrDecomm() {
+			continue
+		}
+		if ver := pr.nodeVer(si); ver != "" && !cos.VersionAtLeast(ver, cmn.Ver5_3) {
+			continue
+		}
+		peers = append(peers, si)
+	}
+	if len(peers) == 0 {
+		return nil
+	}
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathDae.S, Body: body}
-	args.to = core.Proxies
-	args.smap = smap
-	args.minVer, args.nodeVer = cmn.MinVerPageCache, p.primary().nodeVer
-	results := p.bcastGroup(args)
+	args.network = cmn.NetIntraControl
+	args.smap, args.selected, args.nodeCount = smap, peers, len(peers)
+	results := p.bcastSelected(args)
 	freeBcArgs(args)
 	return results
 }
@@ -1506,17 +1548,29 @@ func (p *proxy) actBackend(w http.ResponseWriter, r *http.Request, tag string, u
 	nlog.Infoln("done:", tag, provider)
 }
 
-// remove members that joined with a version that cannot decode the weighted Smap
-func (p *proxy) _rmPre52(clone *smapX) (msgs []string) {
+// under the Smap lock, before each startup metasync; leave unknowns for re-registration
+func (p *proxy) recheckStartup(smap *smapX) (clone *smapX, msgs []string) {
+	clone = smap
+	minVer, what := p.joinReq(smap, p.owner.bmd.get())
+	if minVer == cmn.MinVerNodeJoin {
+		// an unpublished Smap may not have its weighted flag yet
+		if !smap.IsWeighted() {
+			return
+		}
+		minVer, what = cmn.Ver5_2, "placement weights"
+	}
 	primary := p.primary()
-	for _, nodes := range []meta.NodeMap{clone.Tmap, clone.Pmap} {
+	for _, nodes := range []meta.NodeMap{smap.Tmap, smap.Pmap} {
 		for sid, si := range nodes {
-			ver := primary.nodeVer(sid)
-			if ver == "" || sid == p.SID() || cos.VersionAtLeast(ver, cmn.MinVerPlacement) {
+			ver := primary.nodeVer(si)
+			if ver == "" || sid == p.SID() || cos.VersionAtLeast(ver, minVer) {
 				continue
 			}
-			msgs = append(msgs, fmt.Sprintf("%s removing %s version %s from weighted %s - upgrade to %s or later",
-				p, si.StringEx(), ver, clone.StringEx(), cmn.MinVerPlacement))
+			if clone == smap {
+				clone = smap.clone()
+			}
+			msgs = append(msgs, fmt.Sprintf("%s removing %s version %s from %s - %s requires %s or later",
+				p, si.StringEx(), ver, smap.StringEx(), what, minVer))
 			if si.IsTarget() {
 				clone.delTarget(sid)
 			} else {
@@ -1524,5 +1578,5 @@ func (p *proxy) _rmPre52(clone *smapX) (msgs []string) {
 			}
 		}
 	}
-	return msgs
+	return clone, msgs
 }

@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -499,7 +500,7 @@ func TestPodDerivedID(t *testing.T) {
 }
 
 //
-// query parsing
+// query parsing -----------------------------------------------------------------------
 //
 
 func TestDpqETLTransformArgs(t *testing.T) {
@@ -551,7 +552,7 @@ func TestDpqVersionUploadID(t *testing.T) {
 }
 
 //
-// metasync
+// metasync -----------------------------------------------------------------------
 //
 
 func TestMetasyncProxyRejectsMissingIntraHeaders(t *testing.T) {
@@ -646,7 +647,7 @@ func TestExtractConfigHydratesSparse(t *testing.T) {
 }
 
 //
-// moss scans
+// moss (get-batch) scans -----------------------------------------------------------------
 //
 
 func newTestSmapForMossScan(nodeCount int) *smapX {
@@ -701,7 +702,7 @@ func TestMossScan_DecodeMatchesTargetTopLevelIn(t *testing.T) {
 }
 
 //
-// reverse proxy
+// reverse proxy -------------------------------------------------------------------------------
 //
 
 type rpMetadataTransport struct{}
@@ -1054,7 +1055,7 @@ func waitRemais(t *testing.T, p *proxy, ver int64, remoteURL string) {
 }
 
 //
-// backend rate limiting
+// backend rate limiting --------------------------------------------------------------------
 //
 
 const retryPutBody = "retry body"
@@ -1200,6 +1201,12 @@ func TestRLBackendOnDemand(t *testing.T) {
 	backend := &throttleBackend{}
 	bp := &rlbackend{Backend: backend, t: mockTarget}
 
+	acquire := func(verb string) *cos.AdaptRateLim {
+		arl, err := bp.acquire(t.Context(), lom.Bck(), verb)
+		tassert.CheckFatal(t, err)
+		return arl
+	}
+
 	// one-token limiters (minBtwn = 1s): TryAcquire succeeds iff acquire did not take the token
 	oneToken := func(verb string) *cos.AdaptRateLim {
 		arl, err := cos.NewAdaptRateLim(1, 1, time.Second)
@@ -1213,18 +1220,18 @@ func TestRLBackendOnDemand(t *testing.T) {
 	// not pacing until the first 429/503
 	unpaced := oneToken(http.MethodHead)
 	for range 3 {
-		tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodHead) == unpaced, "expected the shared (bucket, verb) limiter")
+		tassert.Fatalf(t, acquire(http.MethodHead) == unpaced, "expected the shared (bucket, verb) limiter")
 	}
 	tassert.Fatalf(t, !unpaced.IsActive() && unpaced.TryAcquire(), "paced before the first 429")
 
 	// pacing once active
 	paced := oneToken(http.MethodPut)
 	paced.Activate()
-	tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodPut) == paced, "expected the shared (bucket, verb) limiter")
+	tassert.Fatalf(t, acquire(http.MethodPut) == paced, "expected the shared (bucket, verb) limiter")
 	tassert.Fatalf(t, !paced.TryAcquire(), "not pacing after activation")
 
 	// the first 429 activates the limiter and gets retried
-	tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodGet) == arl && !arl.IsActive(), "expected inactive (bucket, verb) limiter")
+	tassert.Fatalf(t, acquire(http.MethodGet) == arl && !arl.IsActive(), "expected inactive (bucket, verb) limiter")
 	_, err = bp.GetObj(t.Context(), lom, cmn.OwtGet, nil)
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, arl.IsActive(), "429 did not activate the limiter")
@@ -1232,9 +1239,9 @@ func TestRLBackendOnDemand(t *testing.T) {
 
 	// switching on-demand off and back on retains the activated limiter
 	conf.OnDemand = false
-	tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodGet) == nil, "expected no limiter when not configured")
+	tassert.Fatalf(t, acquire(http.MethodGet) == nil, "expected no limiter when not configured")
 	conf.OnDemand = true
-	tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodGet) == arl && arl.IsActive(), "expected the same activated limiter")
+	tassert.Fatalf(t, acquire(http.MethodGet) == arl && arl.IsActive(), "expected the same activated limiter")
 }
 
 func TestRLBackendHeadReturnsRetryError(t *testing.T) {
@@ -1292,6 +1299,10 @@ func TestRLBackendGetObjReaderReturnsRetryError(t *testing.T) {
 	tassert.Fatalf(t, res.ErrCode == 0, "expected retry code 0, got %d", res.ErrCode)
 	tassert.Fatalf(t, backend.calls == 1, "expected no retry call, got %d calls", backend.calls)
 }
+
+//
+// rate limiting list-objects --------
+//
 
 type (
 	listResult struct {
@@ -1454,6 +1465,37 @@ func TestRLBackendListObjectsCanceled(t *testing.T) {
 	tassert.Fatalf(t, backend.calls == 1, "expected no retry call, got %d calls", backend.calls)
 }
 
+func TestRLBackendAcquireCanceled(t *testing.T) {
+	bck := meta.NewBck("rate-limit-acquire-canceled", apc.AIS, cmn.NsGlobal)
+	bck.Props = &cmn.Bprops{}
+	bck.Props.RateLimit.Backend.Enabled = true
+	// one token per hour, already taken
+	arl, err := cos.NewAdaptRateLim(1, 1, time.Hour)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, arl.TryAcquire(), "expected the only token")
+	key := rateKey(bck, apc.ActList)
+	mockTarget.ratelim.Store(key, arl)
+	defer mockTarget.ratelim.Delete(key)
+
+	backend := &listBackend{results: []listResult{{}}}
+	bp := &rlbackend{Backend: backend, t: mockTarget}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := bp.ListObjects(ctx, bck, &apc.LsoMsg{}, &cmn.LsoRes{})
+		done <- err
+	}()
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("token wait ignored the canceled context")
+	}
+	tassert.Fatalf(t, errors.Is(err, context.Canceled), "expected %v, got %v", context.Canceled, err)
+	tassert.Fatalf(t, backend.calls == 0, "expected no backend call, got %d calls", backend.calls)
+}
+
 type conditionalWriteBackend struct {
 	core.Backend
 	enabled bool
@@ -1470,7 +1512,7 @@ func TestRLBackendCondWrite(t *testing.T) {
 }
 
 //
-// transaction timeouts
+// transaction timeouts --------------------------------------------------------------
 //
 
 const testMaxHostBusy = 20 * time.Second
@@ -1532,7 +1574,7 @@ func TestCheckTimeoutBeginPhaseETL(t *testing.T) {
 }
 
 //
-// head blobs
+// HeadBatch ------------------------------------------------------------
 //
 
 func hdbTestReq(n int) *cmn.HdbReq {
@@ -1592,13 +1634,13 @@ func TestHdbBody(t *testing.T) {
 // a body that waits for the test before it reads and tells when net/http closes it
 type hdbSpyBody struct {
 	io.ReadCloser
-	gate   chan struct{}
+	readCh chan struct{}
 	closed chan struct{}
 	once   sync.Once
 }
 
 func (s *hdbSpyBody) Read(p []byte) (int, error) {
-	<-s.gate
+	<-s.readCh
 	return s.ReadCloser.Read(p)
 }
 
@@ -1618,8 +1660,8 @@ func TestHdbBodyEarlyReply(t *testing.T) {
 	defer srv.Close()
 
 	body, bodyR := hdbPack(memsys.PageMM(), hdbTestReq(apc.HdbSizeDflt))
-	spy := &hdbSpyBody{ReadCloser: bodyR, gate: make(chan struct{}), closed: make(chan struct{})}
-	release := sync.OnceFunc(func() { close(spy.gate) })
+	spy := &hdbSpyBody{ReadCloser: bodyR, readCh: make(chan struct{}), closed: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(spy.readCh) })
 	defer release()
 	args := cmn.HreqArgs{Method: http.MethodPost, Base: srv.URL, Path: apc.URLPathObjects.S, Body: body, BodyR: spy}
 	req, err := args.Req()
@@ -1673,7 +1715,7 @@ func TestHdbErr(t *testing.T) {
 }
 
 //
-// alternate TLS DNS name
+// alternate TLS DNS name ------------------------------------------
 //
 
 type altCallTest struct {
@@ -1710,10 +1752,11 @@ func TestCallAltDNSName(t *testing.T) {
 	smap := newSmap()
 
 	newConfig := func(alt string) *cmn.Config {
-		config := &cmn.Config{Client: &cmn.ClientConf{
+		config := &cmn.Config{}
+		config.ClusterConfig.Client = &cmn.ClientConf{
 			Timeout:     cos.Duration(clientTimeout),
 			TimeoutLong: cos.Duration(30 * time.Second),
-		}}
+		}
 		config.Timeout.CplaneOperation = cos.Duration(2 * time.Second)
 		config.Timeout.MaxKeepalive = cos.Duration(5 * time.Second)
 		config.Net.HTTP.UseHTTPS = true
@@ -1832,5 +1875,141 @@ func TestNotifListenMsgErrors(t *testing.T) {
 			tassert.Fatalf(t, decoded.nl.ErrCnt() == 1 && got != nil && strings.Contains(got.Error(), cause.Error()),
 				"transferred listener dropped error: count=%d, err=%v", decoded.nl.ErrCnt(), got)
 		})
+	}
+}
+
+//
+// proxy health handler --------------------------------------------------------------
+//
+
+func healthReq(net reqNet, query, sid string, version int64) *http.Request {
+	r := httptest.NewRequest(http.MethodGet, apc.URLPathHealth.S, http.NoBody)
+	r.URL.RawQuery = query
+	if sid != "" {
+		r.Header.Set(apc.HdrSenderID, sid)
+		r.Header.Set(apc.HdrSenderName, meta.Pname(sid))
+		r.Header.Set(apc.HdrSenderSmapVer, strconv.FormatInt(version, 10))
+	}
+	return r.WithContext(context.WithValue(r.Context(), keyReqNet, net))
+}
+
+func TestProxyHealth(t *testing.T) {
+	const (
+		peer       = "p2"
+		other      = "p3"
+		apr        = apc.QparamAskPrimary + "=true"
+		cii        = apc.QparamClusterInfo + "=true"
+		primaryCii = apc.QparamPrimaryCii + "=true"
+		prr        = apc.QparamPrimaryReadyReb + "=true"
+	)
+	p := newTestProxy(t, false)
+	p.iniPrimaryState()
+	p.notifs.nls = newListeners()
+	config := cmn.GCO.Get()
+	p.owner.config = newConfigOwner(config)
+	p.owner.rmd = newRMDOwner(config)
+	bo := newBMDOwnerPrx(config, &p.pagecache)
+	bo.put(newBucketMD())
+	p.owner.bmd = bo
+	eo := newEtlMDOwnerPrx(config)
+	eo.put(newEtlMD())
+	p.owner.etl = eo
+
+	const (
+		noContact = iota
+		contact
+		nodeState
+	)
+	check := func(net reqNet, query, sid string, status, want int) {
+		t.Helper()
+		smap := p.owner.smap.get()
+		p.keepalive = &palive{keepalive: keepalive{hb: newHB(time.Hour)}}
+		w := httptest.NewRecorder()
+		p.healthHandler(w, healthReq(net, query, sid, smap.version()))
+		heard := !p.keepalive.timeToPing(sid)
+		if w.Code != status || heard != (want == contact) {
+			t.Fatalf("%s %q from %q: got %d, heard %t (want %d, %t): %s",
+				reqNetName(net), query, sid, w.Code, heard, status, want == contact, w.Body)
+		}
+		if want == nodeState {
+			var nsti cos.NodeStateInfo
+			if err := cos.JSON.Unmarshal(w.Body.Bytes(), &nsti); err != nil || nsti.Smap.Version != smap.version() {
+				t.Fatalf("%q: invalid node state: %s (%v)", query, w.Body, err)
+			}
+		} else if status == http.StatusOK && w.Body.Len() != 0 {
+			t.Fatalf("%q: unexpected body: %s", query, w.Body)
+		}
+	}
+
+	// discovery is available before the Smap validates
+	check(reqNetPub, "", "", http.StatusServiceUnavailable, noContact)
+	p.startup.node.Store(1)
+	check(reqNetCtrl, cii, "", http.StatusOK, nodeState)
+	check(reqNetCtrl, primaryCii, "", http.StatusServiceUnavailable, noContact)
+
+	smap := p.owner.smap.get().clone()
+	smap.addProxy(newSnode(peer, apc.Proxy))
+	smap.addProxy(newSnode(other, apc.Proxy))
+	p.owner.smap.put(smap)
+	check(reqNetCtrl, "", peer, http.StatusServiceUnavailable, contact) // no UUID yet
+
+	smap = smap.clone()
+	smap.UUID = cos.GenUUID()
+	p.owner.smap.put(smap)
+	check(reqNetCtrl, apr, peer, http.StatusOK, contact)
+	check(reqNetPub, prr, "", http.StatusServiceUnavailable, noContact)
+	p.primary().wver.Store(smap.version() + 1)
+	check(reqNetCtrl, apr+"&"+apc.QparamHealthReady, peer, http.StatusServiceUnavailable, contact)
+	p.primary().wver.Store(smap.version())
+	check(reqNetCtrl, apr+"&"+apc.QparamHealthReady, peer, http.StatusOK, contact)
+
+	p.startup.cluster.Store(1)
+	p.owner.rmd.starting.Store(true)
+	check(reqNetPub, prr, "", http.StatusServiceUnavailable, noContact)
+	p.owner.rmd.starting.Store(false)
+	check(reqNetPub, prr, "", http.StatusOK, noContact)
+	check(reqNetCtrl, "", "", http.StatusOK, noContact)
+	check(reqNetCtrl, "", peer, http.StatusOK, contact)
+	check(reqNetCtrl, "", "unknown", http.StatusOK, noContact)
+	check(reqNetCtrl, apr, "", http.StatusBadRequest, noContact)
+	check(reqNetCtrl, prr, "", http.StatusBadRequest, noContact)
+	check(reqNetCtrl, prr, peer, http.StatusOK, contact)
+	check(reqNetCtrl, primaryCii, peer, http.StatusOK, nodeState)
+	check(reqNetCtrl, cii+"&"+apr, peer, http.StatusOK, nodeState)
+	for _, q := range []string{primaryCii + "&" + cii, primaryCii + "&" + apr, prr + "&" + cii, prr + "&" + primaryCii} {
+		check(reqNetCtrl, q, peer, http.StatusBadRequest, noContact)
+	}
+
+	smap = smap.clone()
+	smap.Primary = smap.GetProxy(peer)
+	p.owner.smap.put(smap)
+	p.startup.cluster.Store(0)
+	check(reqNetPub, "", "", http.StatusOK, noContact)
+	check(reqNetPub, apc.QparamHealthReady, "", http.StatusServiceUnavailable, noContact)
+	check(reqNetCtrl, "", peer, http.StatusServiceUnavailable, contact)
+	p.startup.cluster.Store(1)
+	check(reqNetPub, apr, "", http.StatusOK, noContact)
+	check(reqNetCtrl, "", peer, http.StatusOK, contact)
+	check(reqNetCtrl, "", other, http.StatusOK, noContact) // non-primary to non-primary
+	check(reqNetCtrl, apr, peer, http.StatusBadRequest, contact)
+	check(reqNetCtrl, prr+"&"+apr, peer, http.StatusBadRequest, contact)
+	check(reqNetCtrl, primaryCii, peer, http.StatusBadRequest, noContact)
+}
+
+func TestTargetHealthPrimaryOnly(t *testing.T) {
+	tgt := newTestTarget(t, &cmn.AuthConf{})
+	tgt.startup.node.Store(1)
+	tgt.keepalive = &talive{keepalive: keepalive{hb: newHB(time.Hour)}}
+	smap := tgt.owner.smap.get().clone()
+	smap.addProxy(newSnode("peer", apc.Proxy))
+	tgt.owner.smap.put(smap)
+
+	for sid := range smap.Pmap {
+		w := httptest.NewRecorder()
+		tgt.healthCtrlHandler(w, healthReq(reqNetCtrl, "", sid, smap.version()))
+		heard := !tgt.keepalive.timeToPing(sid)
+		if w.Code != http.StatusOK || heard != (sid == testPrimaryID) {
+			t.Errorf("ping from %s: status %d, heard %t", sid, w.Code, heard)
+		}
 	}
 }

@@ -421,6 +421,7 @@ func (t *target) daeSetPrimary(w http.ResponseWriter, r *http.Request, apiItems 
 	}
 }
 
+// on set-primary commit, record the new primary in the target's local Smap
 func (t *target) _setPrim(ctx *smapModifier, clone *smapX) (err error) {
 	if clone.Primary.ID() == ctx.sid {
 		return
@@ -1518,7 +1519,7 @@ func (t *target) healthCtrlHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if smap.GetProxy(senderID) != nil {
+	if senderID == smap.Primary.ID() {
 		t.keepalive.heardFrom(senderID)
 	}
 }

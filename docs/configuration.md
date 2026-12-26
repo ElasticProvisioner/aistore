@@ -167,6 +167,8 @@ A transient cluster update reaches every node that is currently running, but doe
 
 Some settings cannot be changed transiently at all, and the request is rejected: `auth`, `net`, `tracing`, `memsys`, `keepalivetracker`, `timeout.max_keepalive`, `timeout.cplane_operation`, and any cluster-only section.
 
+Use a persistent cluster update for `rate_limit.backend.on_demand`. A transient cluster request that includes this field returns HTTP 501 for either value, before applying any other settings in the request.
+
 #### Transient values can become permanent
 
 `--transient` means the *current* command doesn't write to disk. It does not mean the value is quarantined. Transient values are merged into the same in-memory override set that a later persistent operation writes out.
@@ -564,7 +566,7 @@ Property names come from JSON tags joined with a dot - `client.client_timeout`. 
 Principal paths:
 
 - **Startup:** `cmn.LoadConfig` loads local and persisted-or-initial cluster configuration, hydrates omittable sections, applies `.ais.override_config`, validates.
-- **Persistent cluster update:** `setCluCfgPersistent` runs primary-only pre-flight checks; `configOwner.modify` merges into a private copy, validates, versions, prunes, persists, metasyncs.
+- **Persistent cluster update:** `setCluCfgPersistent` runs primary-only pre-flight checks; `p.modifyConfig` applies changes to a private copy, validates it, updates the version, persists the config and runs metasync.
 - **Metasync receive:** decode, hydrate, then reapply node overrides via `GCO.Update`.
 - **Node update:** `setConfig` clones the effective config, merges a `ConfigToSet`, validates, updates the override set.
 - **Transient cluster update:** `setCluCfgTransient` - `_checkTransient` first, then a daemon-scope update broadcast to active nodes.
@@ -734,7 +736,7 @@ Scope is enforced from `ClusterConfig` tags inside `_copyProps`, with three dist
 
 When adding a restart-sensitive configuration group or field, update `cmn.ConfigRestartRequired`. Restart-sensitive feature flags use the separate `feat.RestartRequired` mask; update it when adding such a flag. These contracts drive warnings; they do not themselves reinitialize anything.
 
-Persistent cluster updates run primary-only pre-flight checks in `ais/prxclu.go`. Transient updates do not take that path. When you add a pre-flight check, decide explicitly what the transient path does - either perform the equivalent check on the merged values, or reject the update. `_checkTransient` currently refuses everything in `cmn.ConfigRestartRequired` plus `auth` and `keepalivetracker`, returning `cmn.NewErrUnsupp` (501). **Do not leave the transient path less validated than the persistent one.**
+Persistent cluster updates run primary-only pre-flight checks in `ais/prxclu.go`. Transient updates do not take that path. When you add a pre-flight check, decide explicitly what the transient path does - either perform the equivalent check on the merged values, or reject the update. `_checkTransient` currently refuses everything in `cmn.ConfigRestartRequired` plus `auth`, `keepalivetracker`, and `rate_limit.backend.on_demand`, returning `cmn.NewErrUnsupp` (501). **Do not leave the transient path less validated than the persistent one.**
 
 Cross-section checks must compare **post-merge** values. `_checkKalive` is the model: it validates its private copy first - resolving zero-means-default and range-checking - and only then compares both intervals against the proposed `timeout.max_keepalive`. Comparing raw `ConfigToSet` zeroes instead would reject a legitimate `interval=0s` and accept an illegitimate `max_keepalive=0s`.
 
